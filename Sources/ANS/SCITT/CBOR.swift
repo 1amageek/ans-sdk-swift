@@ -18,7 +18,7 @@ enum CBOR {
     indirect enum Value: Sendable, Hashable {
         case unsigned(UInt64)
         case negative(Int64)
-        case bytes([UInt8])
+        case bytes(ByteSlice)
         case text(String)
         case array([Item])
         case map([Key: Item])
@@ -41,6 +41,13 @@ enum CBOR {
 
         var bytesValue: [UInt8]? {
             if case .bytes(let bytes) = self {
+                return bytes.array
+            }
+            return nil
+        }
+
+        var bytesSlice: ByteSlice? {
+            if case .bytes(let bytes) = self {
                 return bytes
             }
             return nil
@@ -56,10 +63,14 @@ enum CBOR {
 
     struct Item: Sendable, Hashable {
         let value: Value
-        let raw: [UInt8]
+        let raw: ByteSlice
     }
 
     static func decode(_ bytes: [UInt8]) throws(Error) -> Item {
+        try decode(ByteSlice(bytes))
+    }
+
+    static func decode(_ bytes: ByteSlice) throws(Error) -> Item {
         var decoder = Decoder(bytes: bytes)
         let item = try decoder.decodeItem(depth: 0)
         guard decoder.isAtEnd else {
@@ -68,7 +79,10 @@ enum CBOR {
         return item
     }
 
-    static func encodeSigStructure(protectedBytes: [UInt8], payload: [UInt8]) -> [UInt8] {
+    static func encodeSigStructure<ProtectedBytes: Collection, Payload: Collection>(
+        protectedBytes: ProtectedBytes,
+        payload: Payload
+    ) -> [UInt8] where ProtectedBytes.Element == UInt8, Payload.Element == UInt8 {
         var output: [UInt8] = []
         encodeArrayHeader(count: 4, into: &output)
         encodeText("Signature1", into: &output)
@@ -84,10 +98,10 @@ private struct Decoder {
     private static let maximumArrayElements = 1024
     private static let maximumMapPairs = 256
 
-    private let bytes: [UInt8]
+    private let bytes: ByteSlice
     private var offset: Int = 0
 
-    init(bytes: [UInt8]) {
+    init(bytes: ByteSlice) {
         self.bytes = bytes
     }
 
@@ -158,7 +172,7 @@ private struct Decoder {
             throw .invalidType
         }
 
-        return CBOR.Item(value: value, raw: Array(bytes[start..<offset]))
+        return CBOR.Item(value: value, raw: bytes.slice(start..<offset))
     }
 
     private mutating func readByte() throws(CBOR.Error) -> UInt8 {
@@ -209,11 +223,11 @@ private struct Decoder {
         return value
     }
 
-    private mutating func readBytes(length: Int) throws(CBOR.Error) -> [UInt8] {
+    private mutating func readBytes(length: Int) throws(CBOR.Error) -> ByteSlice {
         guard offset + length <= bytes.count else {
             throw .truncated
         }
-        let result = Array(bytes[offset..<offset + length])
+        let result = bytes.slice(offset..<offset + length)
         offset += length
         return result
     }
@@ -234,7 +248,7 @@ private struct Decoder {
         }
     }
 
-    private static func isValidUTF8(_ bytes: [UInt8]) -> Bool {
+    private static func isValidUTF8(_ bytes: ByteSlice) -> Bool {
         var index = 0
         while index < bytes.count {
             let byte = bytes[index]
@@ -297,11 +311,11 @@ private struct Decoder {
         return true
     }
 
-    private static func isContinuation(_ bytes: [UInt8], at index: Int) -> Bool {
+    private static func isContinuation(_ bytes: ByteSlice, at index: Int) -> Bool {
         isByte(bytes, at: index, in: 0x80...0xbf)
     }
 
-    private static func isByte(_ bytes: [UInt8], at index: Int, in range: ClosedRange<UInt8>) -> Bool {
+    private static func isByte(_ bytes: ByteSlice, at index: Int, in range: ClosedRange<UInt8>) -> Bool {
         guard index < bytes.count else {
             return false
         }
@@ -315,12 +329,12 @@ extension CBOR {
     }
 
     static func encodeText(_ text: String, into output: inout [UInt8]) {
-        let bytes = Array(text.utf8)
+        let bytes = text.utf8
         encodeHeader(major: 3, argument: UInt64(bytes.count), into: &output)
         output.append(contentsOf: bytes)
     }
 
-    static func encodeBytes(_ bytes: [UInt8], into output: inout [UInt8]) {
+    static func encodeBytes<Bytes: Collection>(_ bytes: Bytes, into output: inout [UInt8]) where Bytes.Element == UInt8 {
         encodeHeader(major: 2, argument: UInt64(bytes.count), into: &output)
         output.append(contentsOf: bytes)
     }

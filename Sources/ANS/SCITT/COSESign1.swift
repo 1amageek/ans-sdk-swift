@@ -9,11 +9,11 @@ struct COSESign1: Sendable, Hashable {
         let issuedAt: Int64?
     }
 
-    let protectedBytes: [UInt8]
+    let protectedBytes: ByteSlice
     let protectedHeader: ProtectedHeader
     let unprotected: CBOR.Item
-    let payload: [UInt8]
-    let signature: [UInt8]
+    let payload: ByteSlice
+    let signature: ByteSlice
 
     init(bytes: [UInt8]) throws(SCITTError) {
         guard bytes.count <= 1 << 20 else {
@@ -38,13 +38,13 @@ struct COSESign1: Sendable, Hashable {
         guard case .array(let elements) = arrayItem.value, elements.count == 4 else {
             throw .invalidToken("COSE_Sign1 must be a four element array")
         }
-        guard let protectedBytes = elements[0].value.bytesValue else {
+        guard let protectedBytes = elements[0].value.bytesSlice else {
             throw .invalidToken("COSE protected header must be a byte string")
         }
-        guard let payload = elements[2].value.bytesValue, !payload.isEmpty else {
+        guard let payload = elements[2].value.bytesSlice, !payload.isEmpty else {
             throw .invalidToken("COSE payload must be a non-empty byte string")
         }
-        guard let signature = elements[3].value.bytesValue, signature.count == 64 else {
+        guard let signature = elements[3].value.bytesSlice, signature.count == 64 else {
             throw .invalidToken("COSE ES256 signature must be 64-byte P1363")
         }
 
@@ -62,19 +62,26 @@ struct COSESign1: Sendable, Hashable {
 
         let sigStructure = CBOR.encodeSigStructure(protectedBytes: protectedBytes, payload: payload)
         let digest = SHA256.hash(data: sigStructure)
-        let signature: P256.Signing.ECDSASignature
-        do {
-            signature = try P256.Signing.ECDSASignature(rawRepresentation: self.signature)
-        } catch {
-            throw .invalidToken("Invalid ES256 signature encoding")
-        }
+        let signature = try Self.signature(from: self.signature)
 
         guard key.publicKey.isValidSignature(signature, for: digest) else {
             throw .invalidToken("COSE signature verification failed")
         }
     }
 
-    private static func parseProtectedHeader(_ bytes: [UInt8]) throws(SCITTError) -> ProtectedHeader {
+    private static func signature(from bytes: ByteSlice) throws(SCITTError) -> P256.Signing.ECDSASignature {
+        do {
+            #if hasFeature(Embedded)
+            return try P256.Signing.ECDSASignature(rawRepresentation: bytes.array)
+            #else
+            return try P256.Signing.ECDSASignature(rawRepresentation: bytes)
+            #endif
+        } catch {
+            throw .invalidToken("Invalid ES256 signature encoding")
+        }
+    }
+
+    private static func parseProtectedHeader(_ bytes: ByteSlice) throws(SCITTError) -> ProtectedHeader {
         let item: CBOR.Item
         do {
             item = try CBOR.decode(bytes)
@@ -91,14 +98,14 @@ struct COSESign1: Sendable, Hashable {
             throw .invalidToken("Unsupported COSE algorithm")
         }
 
-        guard let keyID = map[.int(4)]?.value.bytesValue, keyID.count == 4 else {
+        guard let keyID = map[.int(4)]?.value.bytesSlice, keyID.count == 4 else {
             throw .invalidToken("COSE protected header missing 4-byte kid")
         }
 
         let cwtClaims = cwtClaims(from: map[.int(15)])
         return ProtectedHeader(
             algorithm: -7,
-            keyID: keyID,
+            keyID: keyID.array,
             vds: map[.int(395)]?.value.intValue,
             issuer: cwtClaims.issuer,
             issuedAt: cwtClaims.issuedAt

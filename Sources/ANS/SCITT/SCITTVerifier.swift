@@ -3,6 +3,7 @@ import FoundationEssentials
 #elseif canImport(Foundation)
 import Foundation
 #endif
+import Crypto
 
 #if !hasFeature(Embedded)
 public struct SCITTVerifier: SCITTVerifying, Sendable {
@@ -57,7 +58,7 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
             treeSize: proof.treeSize,
             leafIndex: proof.leafIndex,
             rootHash: proof.rootHash,
-            eventBytes: cose.payload,
+            eventBytes: cose.payload.array,
             keyID: cose.protectedHeader.keyID
         )
     }
@@ -101,7 +102,7 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
         }
     }
 
-    private static func extractProof(from unprotected: CBOR.Item, eventBytes: [UInt8]) throws(SCITTError) -> (
+    private static func extractProof(from unprotected: CBOR.Item, eventBytes: ByteSlice) throws(SCITTError) -> (
         treeSize: UInt64,
         leafIndex: UInt64,
         rootHash: [UInt8]
@@ -116,7 +117,7 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
             throw .invalidToken("SCITT receipt VDP missing tree_size or leaf_index")
         }
 
-        var path: [[UInt8]] = []
+        var path: [ByteSlice] = []
         if let pathItem = proofMap[.int(-3)] {
             guard case .array(let items) = pathItem.value else {
                 throw .invalidToken("SCITT receipt inclusion path must be an array")
@@ -125,7 +126,7 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
                 throw .invalidToken("SCITT receipt inclusion path is too long")
             }
             for item in items {
-                guard let hash = item.value.bytesValue, hash.count == 32 else {
+                guard let hash = item.value.bytesSlice, hash.count == 32 else {
                     throw .invalidToken("SCITT receipt inclusion path entries must be 32 bytes")
                 }
                 path.append(hash)
@@ -136,7 +137,7 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
         return (treeSize, leafIndex, rootHash)
     }
 
-    private static func decodeStatusPayload(_ bytes: [UInt8]) throws(SCITTError) -> StatusTokenPayload {
+    private static func decodeStatusPayload(_ bytes: ByteSlice) throws(SCITTError) -> StatusTokenPayload {
         let item: CBOR.Item
         do {
             item = try CBOR.decode(bytes)
@@ -212,9 +213,9 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
     }
 
     private static func fingerprint(in map: [CBOR.Key: CBOR.Item], intKey: Int64, textKey: String) -> Fingerprint? {
-        if let bytes = (map[.int(intKey)] ?? map[.text(textKey)])?.value.bytesValue, bytes.count == 32 {
+        if let bytes = (map[.int(intKey)] ?? map[.text(textKey)])?.value.bytesSlice, bytes.count == 32 {
             do {
-                return try Fingerprint(algorithm: .sha256, bytes: bytes)
+                return try Fingerprint(algorithm: .sha256, bytes: bytes.array)
             } catch {
                 return nil
             }
@@ -260,10 +261,10 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
     }
 
     private static func walkInclusionPath(
-        eventBytes: [UInt8],
+        eventBytes: ByteSlice,
         leafIndex: UInt64,
         treeSize: UInt64,
-        path: [[UInt8]]
+        path: [ByteSlice]
     ) throws(SCITTError) -> [UInt8] {
         guard treeSize > 0, leafIndex < treeSize else {
             throw .invalidToken("Invalid SCITT Merkle proof bounds")
@@ -271,20 +272,20 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
 
         var fn = leafIndex
         var sn = treeSize - 1
-        var root = MerkleProof.leafHash(eventBytes)
+        var root = merkleLeafHash(eventBytes)
 
         for node in path {
             guard sn != 0 else {
                 throw .invalidToken("SCITT Merkle proof has excess path elements")
             }
             if fn & 1 == 1 || fn == sn {
-                root = MerkleProof.nodeHash(left: node, right: root)
+                root = merkleNodeHash(left: node, right: root)
                 while fn & 1 == 0 && fn != 0 {
                     fn >>= 1
                     sn >>= 1
                 }
             } else {
-                root = MerkleProof.nodeHash(left: root, right: node)
+                root = merkleNodeHash(left: root, right: node)
             }
             fn >>= 1
             sn >>= 1
@@ -294,6 +295,49 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
             throw .invalidToken("SCITT Merkle proof has insufficient path elements")
         }
         return root
+    }
+
+    private static func merkleLeafHash(_ bytes: ByteSlice) -> [UInt8] {
+        var hasher = SHA256()
+        update(&hasher, prefix: 0x00)
+        update(&hasher, bytes: bytes)
+        return Array(hasher.finalize())
+    }
+
+    private static func merkleNodeHash(left: ByteSlice, right: [UInt8]) -> [UInt8] {
+        var hasher = SHA256()
+        update(&hasher, prefix: 0x01)
+        update(&hasher, bytes: left)
+        update(&hasher, bytes: right)
+        return Array(hasher.finalize())
+    }
+
+    private static func merkleNodeHash(left: [UInt8], right: ByteSlice) -> [UInt8] {
+        var hasher = SHA256()
+        update(&hasher, prefix: 0x01)
+        update(&hasher, bytes: left)
+        update(&hasher, bytes: right)
+        return Array(hasher.finalize())
+    }
+
+    private static func update(_ hasher: inout SHA256, prefix: UInt8) {
+        var prefix = prefix
+        withUnsafePointer(to: &prefix) { pointer in
+            let buffer = UnsafeRawBufferPointer(start: pointer, count: 1)
+            hasher.update(bufferPointer: buffer)
+        }
+    }
+
+    private static func update(_ hasher: inout SHA256, bytes: ByteSlice) {
+        bytes.withUnsafeBuffer { buffer in
+            hasher.update(bufferPointer: buffer)
+        }
+    }
+
+    private static func update(_ hasher: inout SHA256, bytes: [UInt8]) {
+        bytes.withUnsafeBytes { buffer in
+            hasher.update(bufferPointer: buffer)
+        }
     }
 
     private static func seconds(from duration: Duration) -> Int64 {

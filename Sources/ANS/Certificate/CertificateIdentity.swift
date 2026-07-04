@@ -134,11 +134,11 @@ private enum CertificateParser {
             commonName: commonName,
             dnsNames: dnsNames,
             uriNames: uriNames,
-            subjectPublicKeyInfoBytes: subjectPublicKeyInfo.fullBytes
+            subjectPublicKeyInfoBytes: subjectPublicKeyInfo.fullBytes.array
         )
     }
 
-    private static func parseCommonName(_ subjectBytes: [UInt8]) -> String? {
+    private static func parseCommonName(_ subjectBytes: ByteSlice) -> String? {
         do {
             var subject = DERReader(subjectBytes)
             while !subject.isAtEnd {
@@ -149,7 +149,7 @@ private enum CertificateParser {
                     var attributeReader = DERReader(attribute.content)
                     let oid = try attributeReader.read(tag: 0x06, name: "attribute oid")
                     let value = try attributeReader.readElement(name: "attribute value")
-                    if oid.content == [0x55, 0x04, 0x03] {
+                    if oid.content.elementsEqual([0x55, 0x04, 0x03]) {
                         return string(from: value)
                     }
                 }
@@ -160,7 +160,7 @@ private enum CertificateParser {
         return nil
     }
 
-    private static func parseSubjectAlternativeNames(_ explicitBytes: [UInt8]) -> (dnsNames: [String], uriNames: [String]) {
+    private static func parseSubjectAlternativeNames(_ explicitBytes: ByteSlice) -> (dnsNames: [String], uriNames: [String]) {
         do {
             var explicit = DERReader(explicitBytes)
             let extensions = try explicit.read(tag: 0x30, name: "extensions")
@@ -176,7 +176,7 @@ private enum CertificateParser {
                     _ = try extReader.readElement(name: "critical")
                 }
                 let value = try extReader.read(tag: 0x04, name: "extension value")
-                guard oid.content == [0x55, 0x1D, 0x11] else {
+                guard oid.content.elementsEqual([0x55, 0x1D, 0x11]) else {
                     continue
                 }
 
@@ -218,12 +218,12 @@ private enum CertificateParser {
 
 private struct DERElement {
     let tag: UInt8
-    let content: [UInt8]
-    let fullBytes: [UInt8]
+    let content: ByteSlice
+    let fullBytes: ByteSlice
 }
 
 private struct DERReader {
-    private let bytes: [UInt8]
+    private let bytes: ByteSlice
     private var offset: Int
 
     var isAtEnd: Bool {
@@ -231,6 +231,11 @@ private struct DERReader {
     }
 
     init(_ bytes: [UInt8]) {
+        self.bytes = ByteSlice(bytes)
+        self.offset = 0
+    }
+
+    init(_ bytes: ByteSlice) {
         self.bytes = bytes
         self.offset = 0
     }
@@ -268,8 +273,8 @@ private struct DERReader {
         offset = contentEnd
         return DERElement(
             tag: tag,
-            content: Array(bytes[contentStart..<contentEnd]),
-            fullBytes: Array(bytes[start..<contentEnd])
+            content: bytes.slice(contentStart..<contentEnd),
+            fullBytes: bytes.slice(start..<contentEnd)
         )
     }
 
