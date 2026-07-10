@@ -3,7 +3,6 @@ import FoundationEssentials
 #elseif canImport(Foundation)
 import Foundation
 #endif
-import Crypto
 
 #if !hasFeature(Embedded)
 public struct SCITTVerifier: SCITTVerifying, Sendable {
@@ -272,20 +271,20 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
 
         var fn = leafIndex
         var sn = treeSize - 1
-        var root = merkleLeafHash(eventBytes)
+        var root = MerkleProof.leafHash(eventBytes)
 
         for node in path {
             guard sn != 0 else {
                 throw .invalidToken("SCITT Merkle proof has excess path elements")
             }
             if fn & 1 == 1 || fn == sn {
-                root = merkleNodeHash(left: node, right: root)
+                root = MerkleProof.nodeHash(left: node, right: root)
                 while fn & 1 == 0 && fn != 0 {
                     fn >>= 1
                     sn >>= 1
                 }
             } else {
-                root = merkleNodeHash(left: root, right: node)
+                root = MerkleProof.nodeHash(left: root, right: node)
             }
             fn >>= 1
             sn >>= 1
@@ -295,49 +294,6 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
             throw .invalidToken("SCITT Merkle proof has insufficient path elements")
         }
         return root
-    }
-
-    private static func merkleLeafHash(_ bytes: ByteSlice) -> [UInt8] {
-        var hasher = SHA256()
-        update(&hasher, prefix: 0x00)
-        update(&hasher, bytes: bytes)
-        return Array(hasher.finalize())
-    }
-
-    private static func merkleNodeHash(left: ByteSlice, right: [UInt8]) -> [UInt8] {
-        var hasher = SHA256()
-        update(&hasher, prefix: 0x01)
-        update(&hasher, bytes: left)
-        update(&hasher, bytes: right)
-        return Array(hasher.finalize())
-    }
-
-    private static func merkleNodeHash(left: [UInt8], right: ByteSlice) -> [UInt8] {
-        var hasher = SHA256()
-        update(&hasher, prefix: 0x01)
-        update(&hasher, bytes: left)
-        update(&hasher, bytes: right)
-        return Array(hasher.finalize())
-    }
-
-    private static func update(_ hasher: inout SHA256, prefix: UInt8) {
-        var prefix = prefix
-        withUnsafePointer(to: &prefix) { pointer in
-            let buffer = UnsafeRawBufferPointer(start: pointer, count: 1)
-            hasher.update(bufferPointer: buffer)
-        }
-    }
-
-    private static func update(_ hasher: inout SHA256, bytes: ByteSlice) {
-        bytes.withUnsafeBuffer { buffer in
-            hasher.update(bufferPointer: buffer)
-        }
-    }
-
-    private static func update(_ hasher: inout SHA256, bytes: [UInt8]) {
-        bytes.withUnsafeBytes { buffer in
-            hasher.update(bufferPointer: buffer)
-        }
     }
 
     private static func seconds(from duration: Duration) -> Int64 {

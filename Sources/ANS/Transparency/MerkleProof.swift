@@ -42,16 +42,61 @@ public struct MerkleProof: Sendable, Hashable {
     }
 
     public static func leafHash(_ bytes: [UInt8]) -> [UInt8] {
-        var input: [UInt8] = [0x00]
-        input.append(contentsOf: bytes)
-        return Array(SHA256.hash(data: input))
+        var hasher = SHA256()
+        update(&hasher, prefix: 0x00)
+        update(&hasher, bytes: bytes)
+        return Array(hasher.finalize())
+    }
+
+    static func leafHash(_ bytes: ByteSlice) -> [UInt8] {
+        var hasher = SHA256()
+        update(&hasher, prefix: 0x00)
+        update(&hasher, bytes: bytes)
+        return Array(hasher.finalize())
     }
 
     public static func nodeHash(left: [UInt8], right: [UInt8]) -> [UInt8] {
-        var input: [UInt8] = [0x01]
-        input.append(contentsOf: left)
-        input.append(contentsOf: right)
-        return Array(SHA256.hash(data: input))
+        var hasher = SHA256()
+        update(&hasher, prefix: 0x01)
+        update(&hasher, bytes: left)
+        update(&hasher, bytes: right)
+        return Array(hasher.finalize())
+    }
+
+    static func nodeHash(left: ByteSlice, right: [UInt8]) -> [UInt8] {
+        var hasher = SHA256()
+        update(&hasher, prefix: 0x01)
+        update(&hasher, bytes: left)
+        update(&hasher, bytes: right)
+        return Array(hasher.finalize())
+    }
+
+    static func nodeHash(left: [UInt8], right: ByteSlice) -> [UInt8] {
+        var hasher = SHA256()
+        update(&hasher, prefix: 0x01)
+        update(&hasher, bytes: left)
+        update(&hasher, bytes: right)
+        return Array(hasher.finalize())
+    }
+
+    private static func update(_ hasher: inout SHA256, prefix: UInt8) {
+        var prefix = prefix
+        withUnsafePointer(to: &prefix) { pointer in
+            let buffer = UnsafeRawBufferPointer(start: pointer, count: 1)
+            hasher.update(bufferPointer: buffer)
+        }
+    }
+
+    private static func update(_ hasher: inout SHA256, bytes: ByteSlice) {
+        bytes.withUnsafeBuffer { buffer in
+            hasher.update(bufferPointer: buffer)
+        }
+    }
+
+    private static func update(_ hasher: inout SHA256, bytes: [UInt8]) {
+        bytes.withUnsafeBytes { buffer in
+            hasher.update(bufferPointer: buffer)
+        }
     }
 }
 
