@@ -6,6 +6,27 @@ public struct Agent: Sendable, Hashable, Identifiable {
             rawValue
         }
 
+        public var isUUID: Bool {
+            var count = 0
+            for (offset, byte) in rawValue.utf8.enumerated() {
+                switch offset {
+                case 8, 13, 18, 23:
+                    guard byte == 0x2D else {
+                        return false
+                    }
+                default:
+                    let isDigit = byte >= 0x30 && byte <= 0x39
+                    let isLowercaseHex = byte >= 0x61 && byte <= 0x66
+                    let isUppercaseHex = byte >= 0x41 && byte <= 0x46
+                    guard isDigit || isLowercaseHex || isUppercaseHex else {
+                        return false
+                    }
+                }
+                count += 1
+            }
+            return count == 36
+        }
+
         public init(rawValue: String) {
             self.rawValue = rawValue
         }

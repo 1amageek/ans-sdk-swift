@@ -10,7 +10,7 @@ struct SCITTHeaderSupplierTests {
         let artifacts = StaticArtifacts(receipt: [1, 2, 3], statusToken: [4, 5, 6])
         let verifier = StaticSCITTVerifier(expiresAt: 200)
         let supplier = SCITTHeaderSupplier(
-            agentID: Agent.ID(rawValue: "agent-1"),
+            agentID: Agent.ID(rawValue: "00000000-0000-0000-0000-000000000001"),
             artifacts: artifacts,
             verifier: verifier,
             currentUnixTime: { clock.withLock { $0 } }
@@ -33,7 +33,7 @@ struct SCITTHeaderSupplierTests {
         let artifacts = StaticArtifacts(receipt: [1, 2, 3], statusToken: [4, 5, 6])
         let verifier = StaticSCITTVerifier(expiresAt: 101)
         let supplier = SCITTHeaderSupplier(
-            agentID: Agent.ID(rawValue: "agent-1"),
+            agentID: Agent.ID(rawValue: "00000000-0000-0000-0000-000000000001"),
             artifacts: artifacts,
             verifier: verifier,
             currentUnixTime: { clock.withLock { $0 } }
@@ -44,7 +44,7 @@ struct SCITTHeaderSupplierTests {
 
         let headers = await supplier.currentHeaders()
 
-        #expect(headers.httpHeaders()[SCITTHeaders.receiptHeaderName] == "AQID")
+        #expect(headers.httpHeaders()[SCITTHeaders.receiptHeaderName] == nil)
         #expect(headers.httpHeaders()[SCITTHeaders.statusTokenHeaderName] == nil)
     }
 
@@ -54,7 +54,7 @@ struct SCITTHeaderSupplierTests {
         let artifacts = StaticArtifacts(receipt: nil, statusToken: [4, 5, 6])
         let verifier = StaticSCITTVerifier(expiresAt: 200)
         let supplier = SCITTHeaderSupplier(
-            agentID: Agent.ID(rawValue: "agent-1"),
+            agentID: Agent.ID(rawValue: "00000000-0000-0000-0000-000000000001"),
             artifacts: artifacts,
             verifier: verifier,
             currentUnixTime: { clock.withLock { $0 } }
@@ -71,40 +71,43 @@ struct SCITTHeaderSupplierTests {
         #expect(!(await supplier.healthy()))
         #expect(await supplier.latestError() != nil)
     }
-}
 
-private enum ArtifactError: Error {
-    case unavailable
+    @Test(.timeLimit(.minutes(1)))
+    func rejectsNonPositiveRefreshInterval() {
+        #expect(throws: SCITTHeaderSupplier.ConfigurationError.self) {
+            _ = try SCITTHeaderSupplier.Configuration(minimumRefreshInterval: .zero)
+        }
+    }
 }
 
 private actor StaticArtifacts: SCITTArtifactFetching {
-    private let receiptBytes: [UInt8]?
-    private let statusTokenBytes: [UInt8]?
+    private let receiptBytes: Bytes?
+    private let statusTokenBytes: Bytes?
     private var receiptCount = 0
     private var statusTokenCount = 0
 
-    init(receipt: [UInt8]?, statusToken: [UInt8]?) {
+    init(receipt: Bytes?, statusToken: Bytes?) {
         self.receiptBytes = receipt
         self.statusTokenBytes = statusToken
     }
 
-    func receipt(agentID: Agent.ID) async throws(any Error) -> [UInt8] {
+    func receipt(agentID: Agent.ID) async throws(ANSFailure) -> Bytes {
         receiptCount += 1
         guard let receiptBytes else {
-            throw ArtifactError.unavailable
+            throw .dependency(type: "ArtifactError", message: "unavailable")
         }
         return receiptBytes
     }
 
-    func statusToken(agentID: Agent.ID) async throws(any Error) -> [UInt8] {
+    func statusToken(agentID: Agent.ID) async throws(ANSFailure) -> Bytes {
         statusTokenCount += 1
         guard let statusTokenBytes else {
-            throw ArtifactError.unavailable
+            throw .dependency(type: "ArtifactError", message: "unavailable")
         }
         return statusTokenBytes
     }
 
-    func rootKeys() async throws(any Error) -> [RootKey] {
+    func rootKeys() async throws(ANSFailure) -> [RootKey] {
         []
     }
 
@@ -126,14 +129,30 @@ private actor StaticSCITTVerifier: SCITTVerifying {
         self.expiresAt = expiresAt
     }
 
-    func verifyReceipt(_ bytes: [UInt8]) async throws(any Error) -> VerifiedReceipt {
+    func verifyReceipt(_ bytes: Bytes) async throws(ANSFailure) -> VerifiedReceipt {
         receipts += 1
-        return VerifiedReceipt(treeSize: 1, leafIndex: 0, rootHash: [1], eventBytes: bytes)
+        do {
+            let token = try verifiedToken(exp: expiresAt)
+            return try VerifiedReceipt(
+                treeSize: 1,
+                leafIndex: 0,
+                rootHash: Bytes(repeating: 1, count: 32),
+                eventBytes: bytes,
+                subject: ReceiptSubject(agentID: token.payload.agentID, name: token.payload.name),
+                keyID: [1, 2, 3, 4]
+            )
+        } catch {
+            throw ANSFailure(capturing: error)
+        }
     }
 
-    func verifyStatusToken(_ bytes: [UInt8]) async throws(any Error) -> VerifiedStatusToken {
+    func verifyStatusToken(_ bytes: Bytes) async throws(ANSFailure) -> VerifiedStatusToken {
         tokens += 1
-        return try verifiedToken(exp: expiresAt)
+        do {
+            return try verifiedToken(exp: expiresAt)
+        } catch {
+            throw ANSFailure(capturing: error)
+        }
     }
 
     func receiptCalls() -> Int {

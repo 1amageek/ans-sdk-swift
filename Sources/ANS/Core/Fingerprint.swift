@@ -6,7 +6,7 @@ public struct Fingerprint: Sendable, Hashable, CustomStringConvertible {
     }
 
     public let algorithm: Algorithm
-    public let bytes: [UInt8]
+    public let bytes: Bytes
 
     public var rawValue: String {
         "\(algorithm.rawValue):\(Hex.encode(bytes))"
@@ -14,6 +14,27 @@ public struct Fingerprint: Sendable, Hashable, CustomStringConvertible {
 
     public var description: String {
         rawValue
+    }
+
+    public static func == (lhs: Fingerprint, rhs: Fingerprint) -> Bool {
+        lhs.constantTimeEquals(rhs)
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(algorithm)
+        hasher.combine(bytes)
+    }
+
+    public func constantTimeEquals(_ other: Fingerprint) -> Bool {
+        guard algorithm == other.algorithm, bytes.count == other.bytes.count else {
+            return false
+        }
+
+        var difference: UInt8 = 0
+        for index in bytes.indices {
+            difference |= bytes[index] ^ other.bytes[index]
+        }
+        return difference == 0
     }
 
     public init(rawValue: String) throws(ParsingError) {
@@ -35,10 +56,10 @@ public struct Fingerprint: Sendable, Hashable, CustomStringConvertible {
         }
 
         self.algorithm = algorithm
-        self.bytes = bytes
+        self.bytes = Bytes(bytes)
     }
 
-    public init(algorithm: Algorithm, bytes: [UInt8]) throws(ParsingError) {
+    public init(algorithm: Algorithm, bytes: Bytes) throws(ParsingError) {
         switch algorithm {
         case .sha256:
             guard bytes.count == 32 else {
@@ -50,10 +71,19 @@ public struct Fingerprint: Sendable, Hashable, CustomStringConvertible {
         self.bytes = bytes
     }
 
-    public static func sha256<Bytes: Sequence>(bytes: Bytes) throws(ParsingError) -> Fingerprint where Bytes.Element == UInt8 {
-        let digest = SHA256.hash(data: Array(bytes))
-        return try Fingerprint(algorithm: .sha256, bytes: Array(digest))
+    public init(algorithm: Algorithm, bytes: [UInt8]) throws(ParsingError) {
+        try self.init(algorithm: algorithm, bytes: Bytes(bytes))
     }
+
+    public static func sha256(bytes: Bytes) throws(ParsingError) -> Fingerprint {
+        let digest = SHA256.hash(bytes: bytes)
+        return try Fingerprint(algorithm: .sha256, bytes: Bytes(Array(digest)))
+    }
+
+    public static func sha256(bytes: [UInt8]) throws(ParsingError) -> Fingerprint {
+        try sha256(bytes: Bytes(bytes))
+    }
+
 }
 
 #if !hasFeature(Embedded)

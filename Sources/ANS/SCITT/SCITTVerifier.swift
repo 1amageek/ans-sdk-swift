@@ -26,9 +26,12 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
         rootKeys: [RootKey],
         clockSkew: Duration = .seconds(60),
         currentUnixTime: @escaping @Sendable () -> Int64 = SCITTVerifier.defaultUnixTime
-    ) throws(any Error) {
+    ) throws(ANSFailure) {
+        let keyLookup = try withANSFailure {
+            try SCITTKeyStore(rootKeys: rootKeys)
+        }
         self.init(
-            keyLookup: try SCITTKeyStore(rootKeys: rootKeys),
+            keyLookup: keyLookup,
             clockSkew: clockSkew,
             currentUnixTime: currentUnixTime
         )
@@ -45,55 +48,69 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
         self.clockSkewSeconds = Self.seconds(from: clockSkew)
     }
 
-    public func verifyReceipt(_ bytes: [UInt8]) async throws(any Error) -> VerifiedReceipt {
-        let cose = try COSESign1(bytes: bytes)
-        guard cose.protectedHeader.vds == 1 else {
-            throw SCITTError.invalidToken("SCITT receipt must use RFC9162 vds=1")
+    public func verifyReceipt(_ bytes: Bytes) async throws(ANSFailure) -> VerifiedReceipt {
+        try await withANSFailure {
+            let cose = try COSESign1(bytes: bytes)
+            guard cose.protectedHeader.vds == 1 else {
+                throw SCITTError.invalidToken("SCITT receipt must use RFC9162 vds=1")
+            }
+            let key = try await key(for: cose.protectedHeader.keyID)
+            try cose.verifySignature(with: key)
+            let proof = try Self.extractProof(from: cose.unprotected, eventBytes: cose.payload)
+            let eventBytes = cose.payload
+            let subject = try Self.decodeReceiptSubject(eventBytes)
+            return try VerifiedReceipt(
+                treeSize: proof.treeSize,
+                leafIndex: proof.leafIndex,
+                rootHash: proof.rootHash,
+                eventBytes: eventBytes,
+                subject: subject,
+                keyID: cose.protectedHeader.keyID,
+                issuer: cose.protectedHeader.issuer,
+                issuedAt: cose.protectedHeader.issuedAt
+            )
         }
-        let key = try await key(for: cose.protectedHeader.keyID)
-        try cose.verifySignature(with: key)
-        let proof = try Self.extractProof(from: cose.unprotected, eventBytes: cose.payload)
-        return VerifiedReceipt(
-            treeSize: proof.treeSize,
-            leafIndex: proof.leafIndex,
-            rootHash: proof.rootHash,
-            eventBytes: cose.payload.array,
-            keyID: cose.protectedHeader.keyID
-        )
     }
 
-    public func verifyStatusToken(_ bytes: [UInt8]) async throws(any Error) -> VerifiedStatusToken {
-        let cose = try COSESign1(bytes: bytes)
-        let key = try await key(for: cose.protectedHeader.keyID)
-        try cose.verifySignature(with: key)
-        let payload = try Self.decodeStatusPayload(cose.payload)
+    public func verifyStatusToken(_ bytes: Bytes) async throws(ANSFailure) -> VerifiedStatusToken {
+        try await withANSFailure {
+            let cose = try COSESign1(bytes: bytes)
+            let key = try await key(for: cose.protectedHeader.keyID)
+            try cose.verifySignature(with: key)
+            let payload = try Self.decodeStatusPayload(cose.payload)
 
-        if let expiresAt = payload.expiresAt,
-           currentUnixTime() > expiresAt + clockSkewSeconds {
-            throw SCITTError.invalidToken("SCITT status token expired")
-        }
-        guard !payload.status.shouldReject else {
-            throw SCITTError.invalidStatus(payload.status)
-        }
+            let now = currentUnixTime()
+            if now > Self.saturatingAdd(payload.expiresAt, clockSkewSeconds) {
+                throw SCITTError.invalidToken("SCITT status token expired")
+            }
+            if payload.issuedAt > Self.saturatingAdd(now, clockSkewSeconds) {
+                throw SCITTError.invalidToken("SCITT status token is not valid yet")
+            }
+            guard !payload.status.shouldReject else {
+                throw SCITTError.invalidStatus(payload.status)
+            }
 
-        return VerifiedStatusToken(payload: payload, keyID: cose.protectedHeader.keyID)
+            return try VerifiedStatusToken(payload: payload, keyID: cose.protectedHeader.keyID.detached())
+        }
     }
 
-    private func key(for keyID: [UInt8]) async throws(any Error) -> TrustedSCITTKey {
+    private func key(for keyID: Bytes) async throws(ANSFailure) -> TrustedSCITTKey {
         let first = lookupKey(for: keyID)
         switch first {
         case .success(let key):
             return key
         case .failure(let error):
             guard case .unknownKeyID = error, let refreshableKeyStore else {
-                throw error
+                throw .scitt(error)
             }
             _ = try await refreshableKeyStore.refreshIfCooldownElapsed()
-            return try keyLookup.key(for: keyID)
+            return try withANSFailure {
+                try keyLookup.key(for: keyID)
+            }
         }
     }
 
-    private func lookupKey(for keyID: [UInt8]) -> Result<TrustedSCITTKey, SCITTError> {
+    private func lookupKey(for keyID: Bytes) -> Result<TrustedSCITTKey, SCITTError> {
         do {
             return .success(try keyLookup.key(for: keyID))
         } catch {
@@ -101,10 +118,10 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
         }
     }
 
-    private static func extractProof(from unprotected: CBOR.Item, eventBytes: ByteSlice) throws(SCITTError) -> (
+    private static func extractProof(from unprotected: CBOR.Item, eventBytes: Bytes) throws(SCITTError) -> (
         treeSize: UInt64,
         leafIndex: UInt64,
-        rootHash: [UInt8]
+        rootHash: Bytes
     ) {
         guard case .map(let map) = unprotected.value,
               let vdp = map[.int(396)],
@@ -116,7 +133,7 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
             throw .invalidToken("SCITT receipt VDP missing tree_size or leaf_index")
         }
 
-        var path: [ByteSlice] = []
+        var path: [Bytes] = []
         if let pathItem = proofMap[.int(-3)] {
             guard case .array(let items) = pathItem.value else {
                 throw .invalidToken("SCITT receipt inclusion path must be an array")
@@ -136,7 +153,7 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
         return (treeSize, leafIndex, rootHash)
     }
 
-    private static func decodeStatusPayload(_ bytes: ByteSlice) throws(SCITTError) -> StatusTokenPayload {
+    static func decodeStatusPayload(_ bytes: Bytes) throws(SCITTError) -> StatusTokenPayload {
         let item: CBOR.Item
         do {
             item = try CBOR.decode(bytes)
@@ -147,10 +164,10 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
             throw .invalidToken("Status token payload must be a map")
         }
 
-        guard let statusText = text(in: map, intKey: 2, textKey: "status") else {
+        guard let statusText = try text(in: map, intKey: 2, textKey: "status") else {
             throw .invalidToken("Status token missing status")
         }
-        guard let nameText = text(in: map, intKey: 5, textKey: "ans_name") else {
+        guard let nameText = try text(in: map, intKey: 5, textKey: "ans_name") else {
             throw .invalidToken("Status token missing ans_name")
         }
 
@@ -161,32 +178,54 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
             throw .invalidToken("Invalid ans_name in status token")
         }
 
-        let agentID = text(in: map, intKey: 1, textKey: "agent_id").map(Agent.ID.init(rawValue:))
-        let status = Badge.Status(rawValue: statusText)
-        let issuedAt = int(in: map, intKey: 3, textKey: "iat")
-        let expiresAt = int(in: map, intKey: 4, textKey: "exp")
-        guard expiresAt != nil else {
+        guard let agentIDText = try text(in: map, intKey: 1, textKey: "agent_id"), !agentIDText.isEmpty else {
+            throw .invalidToken("Status token missing agent_id")
+        }
+        guard let status = StatusTokenPayload.Status(rawValue: statusText) else {
+            throw .invalidToken("Status token contains an unknown status")
+        }
+        guard Agent.ID(rawValue: agentIDText).isUUID else {
+            throw .invalidToken("Status token agent_id must be a UUID")
+        }
+        guard let issuedAt = try int(in: map, intKey: 3, textKey: "iat") else {
+            throw .invalidToken("Status token missing iat")
+        }
+        guard let expiresAt = try int(in: map, intKey: 4, textKey: "exp") else {
             throw .invalidToken("Status token missing exp")
         }
+        guard issuedAt <= expiresAt else {
+            throw .invalidToken("Status token exp precedes iat")
+        }
 
-        return StatusTokenPayload(
-            agentID: agentID,
+        return try StatusTokenPayload(
+            agentID: Agent.ID(rawValue: agentIDText),
             name: name,
             status: status,
             issuedAt: issuedAt,
             expiresAt: expiresAt,
-            validIdentityCertificates: try certificateEntries(in: map, intKey: 6, textKey: "valid_identity_certs"),
-            validServerCertificates: try certificateEntries(in: map, intKey: 7, textKey: "valid_server_certs"),
-            metadataHashes: metadataHashes(in: map, intKey: 8, textKey: "metadata_hashes")
+            validIdentityCertificates: try certificateEntries(
+                in: map,
+                intKey: 6,
+                textKey: "valid_identity_certs",
+                expectedKind: .identity
+            ),
+            validServerCertificates: try certificateEntries(
+                in: map,
+                intKey: 7,
+                textKey: "valid_server_certs",
+                expectedKind: .server
+            ),
+            metadataHashes: try metadataHashes(in: map, intKey: 8, textKey: "metadata_hashes")
         )
     }
 
     private static func certificateEntries(
         in map: [CBOR.Key: CBOR.Item],
         intKey: Int64,
-        textKey: String
+        textKey: String,
+        expectedKind: SCITTCertificateEntry.Kind
     ) throws(SCITTError) -> [SCITTCertificateEntry] {
-        guard let item = map[.int(intKey)] ?? map[.text(textKey)] else {
+        guard let item = try field(in: map, intKey: intKey, textKey: textKey) else {
             return []
         }
         guard case .array(let values) = item.value else {
@@ -199,28 +238,41 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
         var entries: [SCITTCertificateEntry] = []
         for value in values {
             guard case .map(let certMap) = value.value else {
-                continue
+                throw .invalidToken("Status token certificate entry must be a map")
             }
-            guard let fingerprint = fingerprint(in: certMap, intKey: 1, textKey: "fingerprint") else {
-                continue
+            let fingerprint = try fingerprint(in: certMap, intKey: 1, textKey: "fingerprint")
+            guard let certType = try text(in: certMap, intKey: 2, textKey: "cert_type"),
+                  let kind = SCITTCertificateEntry.Kind(rawValue: certType) else {
+                throw .invalidToken("Status token certificate entry has an invalid cert_type")
             }
-            let certType = text(in: certMap, intKey: 2, textKey: "cert_type")
-            let kind = certType.flatMap(SCITTCertificateEntry.Kind.init(rawValue:)) ?? .unknown
+            guard kind == expectedKind else {
+                throw .invalidToken("Status token certificate entry is in the wrong certificate set")
+            }
             entries.append(SCITTCertificateEntry(fingerprint: fingerprint, kind: kind))
         }
         return entries
     }
 
-    private static func fingerprint(in map: [CBOR.Key: CBOR.Item], intKey: Int64, textKey: String) -> Fingerprint? {
-        if let bytes = (map[.int(intKey)] ?? map[.text(textKey)])?.value.bytesSlice, bytes.count == 32 {
+    private static func fingerprint(
+        in map: [CBOR.Key: CBOR.Item],
+        intKey: Int64,
+        textKey: String
+    ) throws(SCITTError) -> Fingerprint {
+        guard let item = try field(in: map, intKey: intKey, textKey: textKey) else {
+            throw .invalidToken("Status token certificate entry is missing fingerprint")
+        }
+        if let bytes = item.value.bytesSlice {
+            guard bytes.count == 32 else {
+                throw .invalidToken("Status token SHA-256 fingerprint must be 32 bytes")
+            }
             do {
-                return try Fingerprint(algorithm: .sha256, bytes: bytes.array)
+                return try Fingerprint(algorithm: .sha256, bytes: bytes)
             } catch {
-                return nil
+                throw .invalidToken("Status token certificate fingerprint is invalid")
             }
         }
-        guard let text = text(in: map, intKey: intKey, textKey: textKey) else {
-            return nil
+        guard let text = item.value.textValue else {
+            throw .invalidToken("Status token certificate fingerprint must be text or bytes")
         }
         do {
             if text.lowercased().hasPrefix("sha256:") {
@@ -228,7 +280,7 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
             }
             return try Fingerprint(rawValue: "SHA256:\(text)")
         } catch {
-            return nil
+            throw .invalidToken("Status token certificate fingerprint is invalid")
         }
     }
 
@@ -236,35 +288,87 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
         in map: [CBOR.Key: CBOR.Item],
         intKey: Int64,
         textKey: String
-    ) -> [String: String] {
-        guard let item = map[.int(intKey)] ?? map[.text(textKey)],
-              case .map(let values) = item.value else {
+    ) throws(SCITTError) -> [String: String] {
+        guard let item = try field(in: map, intKey: intKey, textKey: textKey) else {
             return [:]
         }
+        guard case .map(let values) = item.value else {
+            throw .invalidToken("Status token metadata_hashes must be a map")
+        }
+        guard values.count <= 256 else {
+            throw .invalidToken("Status token metadata_hashes is too large")
+        }
+
         var output: [String: String] = [:]
         for (key, value) in values {
             guard case .text(let name) = key, let hash = value.value.textValue else {
-                continue
+                throw .invalidToken("Status token metadata_hashes entries must be text")
             }
             output[name] = hash
         }
         return output
     }
 
-    private static func text(in map: [CBOR.Key: CBOR.Item], intKey: Int64, textKey: String) -> String? {
-        (map[.int(intKey)] ?? map[.text(textKey)])?.value.textValue
+    static func decodeReceiptSubject(_ bytes: Bytes) throws(SCITTError) -> ReceiptSubject {
+#if canImport(FoundationEssentials) || canImport(Foundation)
+        let envelope: ReceiptEnvelope
+        do {
+            envelope = try JSON.decode(ReceiptEnvelope.self, from: bytes)
+        } catch {
+            throw .invalidToken("SCITT receipt event payload must be valid ANS event JSON")
+        }
+
+        guard let event = envelope.event,
+              Agent.ID(rawValue: event.agentID).isUUID else {
+            throw .invalidToken("SCITT receipt event is missing a valid ansId")
+        }
+        let name: Name
+        do {
+            name = try Name(rawValue: event.name)
+        } catch {
+            throw .invalidToken("SCITT receipt event contains an invalid ansName")
+        }
+        return ReceiptSubject(agentID: Agent.ID(rawValue: event.agentID), name: name)
+#else
+        throw .invalidToken("SCITT receipt event decoding requires FoundationEssentials")
+#endif
     }
 
-    private static func int(in map: [CBOR.Key: CBOR.Item], intKey: Int64, textKey: String) -> Int64? {
-        (map[.int(intKey)] ?? map[.text(textKey)])?.value.intValue
+    private static func text(
+        in map: [CBOR.Key: CBOR.Item],
+        intKey: Int64,
+        textKey: String
+    ) throws(SCITTError) -> String? {
+        try field(in: map, intKey: intKey, textKey: textKey)?.value.textValue
+    }
+
+    private static func int(
+        in map: [CBOR.Key: CBOR.Item],
+        intKey: Int64,
+        textKey: String
+    ) throws(SCITTError) -> Int64? {
+        try field(in: map, intKey: intKey, textKey: textKey)?.value.intValue
+    }
+
+    private static func field(
+        in map: [CBOR.Key: CBOR.Item],
+        intKey: Int64,
+        textKey: String
+    ) throws(SCITTError) -> CBOR.Item? {
+        let integerField = map[.int(intKey)]
+        let textField = map[.text(textKey)]
+        guard integerField == nil || textField == nil else {
+            throw .invalidToken("Status token field \(textKey) is duplicated by integer and text keys")
+        }
+        return integerField ?? textField
     }
 
     private static func walkInclusionPath(
-        eventBytes: ByteSlice,
+        eventBytes: Bytes,
         leafIndex: UInt64,
         treeSize: UInt64,
-        path: [ByteSlice]
-    ) throws(SCITTError) -> [UInt8] {
+        path: [Bytes]
+    ) throws(SCITTError) -> Bytes {
         guard treeSize > 0, leafIndex < treeSize else {
             throw .invalidToken("Invalid SCITT Merkle proof bounds")
         }
@@ -308,12 +412,48 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
         return seconds
     }
 
+    private static func saturatingAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+        let (value, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? Int64.max : value
+    }
+
     public static func defaultUnixTime() -> Int64 {
-#if canImport(FoundationEssentials) || canImport(Foundation)
-        Int64(Date().timeIntervalSince1970)
-#else
-        0
-#endif
+        SCITTClock.unixTime()
+    }
+
+    private struct ReceiptEnvelope: Decodable {
+        let ansId: String?
+        let ansName: String?
+        let payload: ReceiptPayload?
+
+        var event: ReceiptEvent? {
+            if let ansId, let ansName {
+                return ReceiptEvent(agentID: ansId, name: ansName)
+            }
+            return payload?.producer.event.value
+        }
+    }
+
+    private struct ReceiptPayload: Decodable {
+        let producer: ReceiptProducer
+    }
+
+    private struct ReceiptProducer: Decodable {
+        let event: ReceiptEventDTO
+    }
+
+    private struct ReceiptEventDTO: Decodable {
+        let ansId: String
+        let ansName: String
+
+        var value: ReceiptEvent {
+            ReceiptEvent(agentID: ansId, name: ansName)
+        }
+    }
+
+    private struct ReceiptEvent {
+        let agentID: String
+        let name: String
     }
 }
 

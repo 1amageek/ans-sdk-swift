@@ -27,7 +27,10 @@ struct RegistryClientTests {
                 Endpoint(
                     url: try URI(rawValue: "https://agent.example.com/mcp"),
                     protocolKind: .mcp,
-                    transports: [.streamableHTTP]
+                    transports: [.streamableHTTP],
+                    metadataHash: try Fingerprint(
+                        rawValue: "SHA256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    )
                 ),
             ],
             version: try Version("1.0.0"),
@@ -156,7 +159,10 @@ struct RegistryClientTests {
                 Endpoint(
                     url: try URI(rawValue: "https://agent.example.com/mcp"),
                     protocolKind: .mcp,
-                    transports: [.streamableHTTP]
+                    transports: [.streamableHTTP],
+                    metadataHash: try Fingerprint(
+                        rawValue: "SHA256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    )
                 ),
             ],
             version: try Version("1.0.0")
@@ -170,7 +176,9 @@ struct RegistryClientTests {
         #expect(sent?.method == .post)
         #expect(sent?.uri.rawValue == "https://registry.ans.godaddy.com/v2/ans/agents")
         #expect(sentBody.contains("\"version\":\"1.0.0\""))
+        #expect(sentBody.contains("\"metaDataHash\":\"SHA256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""))
         #expect(!sentBody.contains("identityCsrPEM"))
+        #expect(!sentBody.contains("discoveryProfiles"))
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -197,7 +205,7 @@ struct RegistryClientTests {
             _ = try await registry.register(request)
             #expect(Bool(false))
         } catch {
-            #expect(error as? ValidationError == .missingIdentityCSRPEM)
+            #expect(error == .validation(.missingIdentityCSRPEM))
         }
 
         #expect(await transport.lastRequest() == nil)
@@ -223,6 +231,7 @@ struct RegistryClientTests {
                   "endpoints": [
                     {
                       "agentUrl": "https://agent.example.com/mcp",
+                      "metaDataHash": "SHA256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
                       "protocol": "MCP",
                       "transports": ["STREAMABLE-HTTP"],
                       "functions": []
@@ -243,14 +252,25 @@ struct RegistryClientTests {
         )
         let registry = RegistryClient(client: Client(configuration: configuration, transport: transport))
 
-        let page = try await registry.listAgents(page: Page(limit: 20, cursor: "cursor-1"), status: .active)
+        let page = try await registry.listAgents(
+            page: Page(limit: 20, cursor: "cursor-1"),
+            statuses: [.active, .deprecated],
+            host: try Host(rawValue: "agent.example.com")
+        )
         let sent = await transport.lastRequest()
 
         #expect(page.items.first?.id == Agent.ID(rawValue: "agent-1"))
         #expect(page.items.first?.links.first?.rel == "self")
+        #expect(
+            page.items.first?.endpoints.first?.metadataHash?.rawValue
+                == "SHA256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        )
         #expect(page.nextCursor == "cursor-2")
         #expect(page.hasMore)
-        #expect(sent?.uri.rawValue == "https://registry.ans.godaddy.com/v2/ans/agents?limit=20&cursor=cursor-1&status=ACTIVE")
+        #expect(
+            sent?.uri.rawValue
+                == "https://registry.ans.godaddy.com/v2/ans/agents?limit=20&cursor=cursor-1&agentHost=agent.example.com&status=ACTIVE&status=DEPRECATED"
+        )
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -298,7 +318,7 @@ private actor RecordingTransport: Transport {
         self.response = response
     }
 
-    func send(_ request: Request) async throws(any Error) -> Response {
+    func send(_ request: Request) async throws(ANSFailure) -> Response {
         self.request = request
         return response
     }

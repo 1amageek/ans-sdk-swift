@@ -62,16 +62,13 @@ struct ClientTests {
         do {
             _ = try await client.post(ClientPayload.self, path: "/ans/agents", body: ClientPayload(value: "created"))
             #expect(Bool(false))
-        } catch let error as HTTPError {
+        } catch {
             let request = await transport.lastRequest()
             let body = String(decoding: request?.body ?? [], as: UTF8.self)
 
-            #expect(error.statusCode == 409)
-            #expect(error.body == Array("conflict".utf8))
+            #expect(error == .http(HTTPError(statusCode: 409, body: Bytes(Array("conflict".utf8)))))
             #expect(request?.method == .post)
             #expect(body.contains("\"value\":\"created\""))
-        } catch {
-            #expect(Bool(false))
         }
     }
 
@@ -85,10 +82,8 @@ struct ClientTests {
         do {
             _ = try await client.getFromTransparencyLog(ClientPayload.self, path: "/checkpoint")
             #expect(Bool(false))
-        } catch let error as ValidationError {
-            #expect(error == .missingTransparencyLogBaseURI)
         } catch {
-            #expect(Bool(false))
+            #expect(error == .validation(.missingTransparencyLogBaseURI))
         }
     }
 }
@@ -105,7 +100,7 @@ private actor ClientRecordingTransport: Transport {
         self.response = response
     }
 
-    func send(_ request: Request) async throws(any Error) -> Response {
+    func send(_ request: Request) async throws(ANSFailure) -> Response {
         self.request = request
         return response
     }

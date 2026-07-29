@@ -6,7 +6,7 @@ public struct BadgeDiscovery: Sendable {
         self.resolver = resolver
     }
 
-    public func records(for host: Host) async throws(any Error) -> [BadgeRecord] {
+    public func records(for host: Host) async throws(ANSFailure) -> [BadgeRecord] {
         switch try await resolver.lookupBadgeRecords(for: host) {
         case .found(let records):
             return records
@@ -15,7 +15,7 @@ public struct BadgeDiscovery: Sendable {
         }
     }
 
-    public func record(for host: Host, version: Version) async throws(any Error) -> BadgeRecord? {
+    public func record(for host: Host, version: Version) async throws(ANSFailure) -> BadgeRecord? {
         let records = try await records(for: host)
         if let exact = records.first(where: { $0.version == version }) {
             return exact
@@ -23,7 +23,7 @@ public struct BadgeDiscovery: Sendable {
         return records.first(where: { $0.version == nil })
     }
 
-    public func preferredRecord(for host: Host) async throws(any Error) -> BadgeRecord? {
+    public func preferredRecord(for host: Host) async throws(ANSFailure) -> BadgeRecord? {
         let records = try await records(for: host)
         return records.sorted { lhs, rhs in
             switch (lhs.version, rhs.version) {

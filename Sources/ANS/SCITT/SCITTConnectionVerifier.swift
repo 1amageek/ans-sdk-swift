@@ -19,12 +19,12 @@ public struct SCITTConnectionVerifier: Sendable {
         host: Host,
         role: Role,
         receiptPolicy: ReceiptPolicy = .optional
-    ) async throws(any Error) -> Outcome {
+    ) async throws(ANSFailure) -> Outcome {
         guard !headers.isEmpty else {
-            throw SCITTError.missingHeaders
+            throw .scitt(.missingHeaders)
         }
         guard headers.hasStatusToken else {
-            throw SCITTError.partialHeaders
+            throw .scitt(.partialHeaders)
         }
 
         let tokenHash = SCITTVerificationCache.hash(headers.statusToken)
@@ -44,35 +44,43 @@ public struct SCITTConnectionVerifier: Sendable {
         }
         let payload = token.payload
 
-        let outcome = try outcome(for: payload, certificate: certificate, host: host, role: role)
-        if receiptPolicy == .optional,
-           !headers.hasReceipt,
-           let cached = cache?.outcome(context: context, tokenHash: tokenHash, receiptHash: nil) {
+        try withANSFailure {
+            try validate(payload: payload, certificate: certificate, host: host, role: role)
+        }
+        if receiptPolicy == .required, !headers.hasReceipt {
+            throw .scitt(.partialHeaders)
+        }
+        if let cached = cache?.outcome(context: context, tokenHash: tokenHash, receiptHash: receiptHash),
+           acceptsCachedOutcome(cached.outcome, receiptHash: receiptHash, policy: receiptPolicy) {
             return cached.outcome
         }
 
-        let boundReceiptHash = try await verifiedBoundReceiptHash(
+        let receipt = try await verifyReceipt(
             headers: headers,
             receiptHash: receiptHash,
-            receiptPolicy: receiptPolicy
+            receiptPolicy: receiptPolicy,
+            payload: payload
         )
-        if let cached = cache?.outcome(context: context, tokenHash: tokenHash, receiptHash: boundReceiptHash) {
-            return cached.outcome
-        }
 
-        cacheOutcome(outcome, token: token, context: context, tokenHash: tokenHash, receiptHash: nil)
-        if let boundReceiptHash {
-            cacheOutcome(outcome, token: token, context: context, tokenHash: tokenHash, receiptHash: boundReceiptHash)
-        }
+        let tier: VerificationTier = receipt.isVerified ? .fullSCITT : .statusTokenVerified
+        let outcome = Outcome.verified(
+            .scitt(
+                token: token,
+                tier: tier,
+                matchedFingerprint: certificate.fingerprint,
+                badge: nil
+            )
+        )
+        cacheOutcome(outcome, token: token, context: context, tokenHash: tokenHash, receiptHash: receipt.hash)
         return outcome
     }
 
-    private func outcome(
-        for payload: StatusTokenPayload,
+    private func validate(
+        payload: StatusTokenPayload,
         certificate: CertificateIdentity,
         host: Host,
         role: Role
-    ) throws(SCITTError) -> Outcome {
+    ) throws(SCITTError) {
         guard payload.status.allowsConnection else {
             throw SCITTError.invalidStatus(payload.status)
         }
@@ -91,22 +99,41 @@ public struct SCITTConnectionVerifier: Sendable {
             throw SCITTError.fingerprintMismatch
         }
 
-        if payload.status == .deprecated {
-            return .degraded(.deprecatedBadge)
+        switch role {
+        case .server:
+            guard certificate.matches(host: host) else {
+                let certificateHost: Host
+                do {
+                    certificateHost = try certificate.host()
+                } catch {
+                    throw SCITTError.missingCertificateHost
+                }
+                throw SCITTError.certificateHostMismatch(expected: host, actual: certificateHost)
+            }
+        case .identity:
+            let certificateName: Name
+            do {
+                certificateName = try certificate.ansName()
+            } catch {
+                throw SCITTError.missingANSName
+            }
+            guard certificateName == payload.name else {
+                throw SCITTError.ansNameMismatch(expected: payload.name, actual: certificateName)
+            }
         }
-        return .verified
     }
 
-    private func verifiedBoundReceiptHash(
+    private func verifyReceipt(
         headers: SCITTHeaders,
-        receiptHash: [UInt8]?,
-        receiptPolicy: ReceiptPolicy
-    ) async throws(any Error) -> [UInt8]? {
+        receiptHash: Bytes?,
+        receiptPolicy: ReceiptPolicy,
+        payload: StatusTokenPayload
+    ) async throws(ANSFailure) -> ReceiptVerification {
         guard let receiptHash else {
             if receiptPolicy == .required {
-                throw SCITTError.partialHeaders
+                throw .scitt(.partialHeaders)
             }
-            return nil
+            return ReceiptVerification(hash: nil, isVerified: false)
         }
 
         let receipt: VerifiedReceipt
@@ -116,40 +143,54 @@ public struct SCITTConnectionVerifier: Sendable {
             do {
                 receipt = try await verifier.verifyReceipt(headers.receipt)
             } catch {
-                if receiptPolicy == .required {
+                if receiptPolicy != .optional {
                     throw error
                 }
-                return nil
+                return ReceiptVerification(hash: receiptHash, isVerified: false)
             }
         }
 
-        guard receipt.eventBytes == headers.statusToken else {
-            if receiptPolicy == .required {
-                throw SCITTError.invalidToken("SCITT receipt is not bound to status token")
+        guard receipt.subject.agentID == payload.agentID,
+              receipt.subject.name == payload.name else {
+            if receiptPolicy != .optional {
+                throw .scitt(.invalidToken("SCITT receipt subject does not match status token"))
             }
-            return nil
+            return ReceiptVerification(hash: receiptHash, isVerified: false)
         }
 
         cache?.insertVerifiedReceipt(receipt, hash: receiptHash)
-        return receiptHash
+        return ReceiptVerification(hash: receiptHash, isVerified: true)
+    }
+
+    private func acceptsCachedOutcome(
+        _ outcome: Outcome,
+        receiptHash: Bytes?,
+        policy: ReceiptPolicy
+    ) -> Bool {
+        guard receiptHash != nil, policy != .optional else {
+            return true
+        }
+        return outcome.verificationTier == .fullSCITT
     }
 
     private func cacheOutcome(
         _ outcome: Outcome,
         token: VerifiedStatusToken,
         context: SCITTVerificationCache.OutcomeContext,
-        tokenHash: [UInt8],
-        receiptHash: [UInt8]?
+        tokenHash: Bytes,
+        receiptHash: Bytes?
     ) {
-        guard let expiresAt = token.payload.expiresAt else {
-            return
-        }
         cache?.insertOutcome(
-            SCITTVerificationCache.CachedOutcome(outcome: outcome, token: token, expiresAt: expiresAt),
+            SCITTVerificationCache.CachedOutcome(outcome: outcome, token: token, expiresAt: token.payload.expiresAt),
             context: context,
             tokenHash: tokenHash,
             receiptHash: receiptHash
         )
+    }
+
+    private struct ReceiptVerification {
+        let hash: Bytes?
+        let isVerified: Bool
     }
 }
 #endif

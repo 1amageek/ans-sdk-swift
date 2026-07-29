@@ -2,8 +2,8 @@ public struct SCITTHeaders: Sendable, Hashable {
     public static let receiptHeaderName = "X-SCITT-Receipt"
     public static let statusTokenHeaderName = "X-ANS-Status-Token"
 
-    public let receipt: [UInt8]
-    public let statusToken: [UInt8]
+    public let receipt: Bytes
+    public let statusToken: Bytes
 
     public var isEmpty: Bool {
         receipt.isEmpty && statusToken.isEmpty
@@ -21,7 +21,7 @@ public struct SCITTHeaders: Sendable, Hashable {
         hasReceipt && hasStatusToken
     }
 
-    public init(receipt: [UInt8] = [], statusToken: [UInt8] = []) {
+    public init(receipt: Bytes = [], statusToken: Bytes = []) {
         self.receipt = receipt
         self.statusToken = statusToken
     }
@@ -29,13 +29,13 @@ public struct SCITTHeaders: Sendable, Hashable {
     public init(httpHeaders: [String: String]) throws(Base64.DecodingError) {
         let receiptValue = Self.headerValue(named: Self.receiptHeaderName, in: httpHeaders)
         let statusTokenValue = Self.headerValue(named: Self.statusTokenHeaderName, in: httpHeaders)
-        let receipt: [UInt8]
+        let receipt: Bytes
         if let receiptValue {
             receipt = try Base64.decode(receiptValue)
         } else {
             receipt = []
         }
-        let statusToken: [UInt8]
+        let statusToken: Bytes
         if let statusTokenValue {
             statusToken = try Base64.decode(statusTokenValue)
         } else {

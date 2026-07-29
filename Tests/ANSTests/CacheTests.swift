@@ -206,8 +206,130 @@ struct CacheTests {
         #expect(cache.count == 1)
     }
 
+    @Test(.timeLimit(.minutes(1)))
+    func refreshesExpiredEntriesThatRemainWithinStaleRetention() async throws {
+        let clock = Mutex(Int64(0))
+        let host = try Host(rawValue: "agent.example.com")
+        let configuration = try Cache.Configuration(
+            defaultTTL: .seconds(5),
+            refreshThreshold: .seconds(1),
+            staleRetention: .seconds(10)
+        )
+        let cache = Cache(configuration: configuration, monotonicNanoseconds: {
+            clock.withLock { $0 }
+        })
+        cache.insert(try badge(for: host, bytes: [1]), for: host)
+        clock.withLock { $0 = 6_000_000_000 }
+        let refreshed = try badge(for: host, bytes: [2])
+
+        let failures = await cache.refreshExpiringEntries { _ -> Result<Badge?, CacheRefreshFailure> in
+            .success(refreshed)
+        }
+
+        #expect(failures.isEmpty)
+        #expect(cache.entry(for: host)?.badge == refreshed)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func delayedRefreshDoesNotOverwriteNewerForegroundInsert() async throws {
+        let clock = Mutex(Int64(0))
+        let host = try Host(rawValue: "agent.example.com")
+        let configuration = try Cache.Configuration(
+            defaultTTL: .seconds(10),
+            refreshThreshold: .seconds(10)
+        )
+        let cache = Cache(configuration: configuration, monotonicNanoseconds: {
+            clock.withLock { $0 }
+        })
+        cache.insert(try badge(for: host, bytes: [1]), for: host)
+        let foreground = try badge(for: host, bytes: [2])
+        let delayed = try badge(for: host, bytes: [3])
+
+        let failures = await cache.refreshExpiringEntries { _ -> Result<Badge?, CacheRefreshFailure> in
+            cache.insert(foreground, for: host)
+            return .success(delayed)
+        }
+
+        #expect(failures.isEmpty)
+        #expect(cache.entry(for: host)?.badge == foreground)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func refreshReturnsFailuresToCaller() async throws {
+        let clock = Mutex(Int64(0))
+        let host = try Host(rawValue: "agent.example.com")
+        let configuration = try Cache.Configuration(defaultTTL: .zero)
+        let cache = Cache(configuration: configuration, monotonicNanoseconds: {
+            clock.withLock { $0 }
+        })
+        cache.insert(try badge(for: host, bytes: [1]), for: host)
+
+        let failures = await cache.refreshExpiringEntries { _ -> Result<Badge?, CacheRefreshFailure> in
+            .failure(.unavailable)
+        }
+
+        #expect(failures == [.unavailable])
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func replacingVersionIndexRemovesOrphanedEntries() throws {
+        let host = try Host(rawValue: "agent.example.com")
+        let first = try Version("1.0.0")
+        let second = try Version("2.0.0")
+        let cache = Cache()
+        cache.insert(try badge(for: host, bytes: [1]), for: host, version: first)
+        cache.insert(try badge(for: host, bytes: [2]), for: host, version: second)
+
+        cache.setVersions([first], for: host)
+
+        #expect(cache.entry(for: host, version: first) != nil)
+        #expect(cache.entry(for: host, version: second) == nil)
+        #expect(cache.count == 1)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func rejectsNonPositiveBackgroundRefreshInterval() {
+        let cache = Cache()
+
+        #expect(throws: Cache.RefreshError.self) {
+            _ = try cache.startBackgroundRefresh(
+                interval: .zero,
+                refresh: { _ -> Result<Badge?, CacheRefreshFailure> in .success(nil) },
+                onFailures: { _ in }
+            )
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func concurrentReadsAndWritesPreserveAllEntries() async throws {
+        let entryCount = 128
+        let cache = Cache()
+        let entries = try (0..<entryCount).map { index in
+            let host = try Host(rawValue: "agent-\(index).example.com")
+            return (host, try badge(for: host, bytes: [UInt8(truncatingIfNeeded: index)]))
+        }
+
+        await withTaskGroup(of: Void.self) { group in
+            for (host, badge) in entries {
+                group.addTask {
+                    cache.insert(badge, for: host)
+                    _ = cache.entry(for: host)
+                }
+            }
+        }
+
+        #expect(cache.count == entryCount)
+        for (host, badge) in entries {
+            #expect(cache.entry(for: host)?.badge == badge)
+        }
+    }
+
     private func badge(for host: Host, bytes: [UInt8]) throws -> Badge {
         let fingerprint = try Fingerprint.sha256(bytes: bytes)
         return Badge(host: host, status: .active, serverFingerprint: fingerprint)
     }
+}
+
+private enum CacheRefreshFailure: Error, Sendable, Equatable {
+    case unavailable
 }

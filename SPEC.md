@@ -4,7 +4,7 @@ This package exposes one library product, `ANS`.
 
 | Item | Requirement |
 | --- | --- |
-| Swift tools version | 6.3 or newer |
+| Swift tools version | 6.4 snapshot `2026-07-17` or newer compatible 6.4 snapshot |
 | Product | `ANS` |
 | Module | `ANS` |
 | Namespace style | Module namespace, no wrapper `ANS` type |
@@ -31,9 +31,9 @@ DispatchQueue, or platform certificate stores.
 
 | Environment | Behavior |
 | --- | --- |
-| `FoundationEssentials` available | Compile Data and JSON convenience APIs |
-| `Foundation` available | Compile the same convenience APIs against Foundation |
-| Neither available | Core values, hashing, and synchronous verification still compile |
+| `FoundationEssentials` available | Use it for `Bytes`, Data interoperability, and JSON APIs |
+| `Foundation` available | Compile the same surface against Foundation |
+| Neither available | Use array-backed `Bytes`; Data and JSON APIs are unavailable |
 
 Embedded Swift does not expose `Codable`, `Encoder`, or `Decoder`. For that
 reason JSON conveniences and Codable conformances are compiled only outside
@@ -43,19 +43,23 @@ verification path.
 | API surface | Apple / WASM | Embedded |
 | --- | --- | --- |
 | Values | available | available |
+| `Bytes` storage and zero-copy slices | available | available |
 | `Fingerprint.sha256(bytes:)` | available | available |
 | `Fingerprint.sha256(der:)` | available when Data exists | available when Data exists |
 | Codable conformances | available | unavailable |
 | JSON helper | available | unavailable |
-| Async transport/client protocols | available | unavailable |
+| Async capability protocols | available | available |
 | `BadgeVerifier` | available | available |
-| `Cache` | available with `Mutex` | available with injected monotonic time |
-| `Caching` protocol | available | unavailable |
+| `Cache` | available with `Mutex` | available with the same `Mutex` contract and injected monotonic time |
+| `Caching` protocol | available | available |
+| Concrete Foundation/JSON clients | available when serialization exists | unavailable |
+| SCITT policy and verification protocols | available | available |
 
 ## Core Types
 
 | Type | Responsibility |
 | --- | --- |
+| `Bytes` | Shared owned binary storage with bounded zero-copy slices |
 | `Version` | Numeric `major.minor.patch` version |
 | `Host` | Strict FQDN validation |
 | `Name` | `ans://v{major}.{minor}.{patch}.{host}` identifier |
@@ -88,19 +92,40 @@ provider lookup so certificate rotation can recover. If the provider throws,
 `FailurePolicy.failOpenWithCache` may accept a stale cached badge only after the
 badge is re-verified against the requested host and fingerprint.
 
+Successful outcomes carry explicit `Outcome.Evidence`: `.pki`, `.badge`, or
+`.scitt`. Degraded outcomes retain any evidence that was actually verified.
+The verification tier is derived from that evidence; infrastructure fail-open
+without evidence does not claim badge verification.
+
 `Cache` stores entries by host and by host-version. Defaults align with the Go
 and Rust SDKs: 1000 entries, 5 minute TTL, 1 minute refresh threshold, and 10
-minute stale retention. On Apple platforms and WASM it uses `Mutex` because the
-critical section is short and contains no suspension. On Embedded Swift,
-`Mutex` and `ContinuousClock` are not available, so `Cache` exposes the same
-operations with host-supplied monotonic nanoseconds for TTL behavior.
+minute stale retention. Every target stores the same `State` in
+`Synchronization.Mutex<State>` and uses the same `withLock` read and mutation
+entry points because the critical section is short and contains no suspension.
+The bounded cache indexes are array-backed because the pinned Swift 6.4
+regular-WASI runtime traps when allocating `Dictionary` storage for the ANS
+composite entry types; `maxEntries` bounds the linear scan cost.
+The fixed Embedded SDK does not expose `ContinuousClock`, so Embedded hosts
+supply monotonic nanoseconds for TTL behavior without weakening synchronization.
+The Embedded initializer requires that clock explicitly and has no frozen-time
+fallback. Manual refresh callbacks return typed `Result` failures on every
+target. The convenience background timer remains outside Embedded because the
+fixed SDK does not expose a sleeping clock API. A
+refresh replaces an entry only when the entry generation captured before the
+await is still current.
 
 ## Protocol Boundaries
+
+All throwing protocol requirements use `throws(ANSFailure)`. Concrete parsing,
+validation, certificate, cryptographic, SCITT, HTTP, and serialization errors
+are preserved as distinct enum cases. External implementations can convert a
+dependency error with `ANSFailure(capturing:)`; this conversion never changes a
+failure into a success value.
 
 | Protocol | Capability |
 | --- | --- |
 | `BadgeProviding` | Fetch current badge evidence for a host |
-| `Caching` | Cache abstraction for non-Embedded verifier injection |
+| `Caching` | Cache abstraction with the same Sendable and synchronization contract on every target |
 | `Transport` | Send runtime-provided HTTP-like requests |
 | `Registry` | Registry workflow boundary |
 | `TransparencyLog` | Transparency-log evidence boundary |
@@ -119,7 +144,7 @@ SDKs and are intentionally excluded.
 | Core ANS values (`Name`, `Host`, `Version`, fingerprint) | yes | yes | yes | yes | `Name`, `Host`, `Version`, `Fingerprint` |
 | Endpoint/function/registration models | yes | yes | yes | yes | `Endpoint`, `Function`, `Registration` |
 | Legacy registry workflow | yes | yes | yes | v1 | `Registry` / `RegistryClient` |
-| v2 agent management | spec | spec | spec | `/ans/agents` | `registerAgent`, `listAgents`, `agentDetails`, v2 validation, v2 revoke |
+| v2 agent management | spec | spec | spec | `/ans/agents` | `registerAgent`, multi-status/host `listAgents`, `agentDetails`, v2 validation, v2 revoke |
 | Certificate retrieval and CSR status | yes | yes | yes | v1/v2 | `Certificate`, `CSR`, `submitCSR`, `csrStatus` |
 | Server certificate renewal | spec | spec | spec | v2 | `Renewal`, `submitServerCertificateRenewal`, status, cancel, verify ACME |
 | Verified Identity management | spec | spec | spec | v2 optional | `Identity.ChallengeRound`, `Identity.Details`, register/list/rotate/verify/revoke/link/unlink |
@@ -173,6 +198,11 @@ flowchart TB
 `URI.appending(path:)` preserves a base path. This is required because v2
 registry deployments use a base URI such as `https://host/v2` with paths under
 `/ans/...`.
+
+The v2 registration DTO excludes v1-only discovery profiles. Endpoint
+`metaDataHash` is preserved in both request and response directions.
+`listAgents` emits repeated `status` query items and the `agentHost` exact-match
+filter defined by the v2 contract.
 
 ## Transparency Log Surface
 
@@ -240,6 +270,47 @@ flowchart LR
 `X-SCITT-Receipt` is optional and upgrades the proof when present, but receipt
 absence must not invalidate an otherwise valid status token.
 
+Receipt handling has three explicit policies: optional enhancement, strict
+validation when presented, and required presence. `SCITTPolicy.requireSCITT`
+uses strict-present semantics because the status token is the minimum SCITT
+proof. A full-SCITT result requires the verified receipt event's `ansId` and
+`ansName` to match the verified status token. Outcome cache keys preserve the
+exact token/receipt evidence tuple, so a full receipt result cannot elevate a
+later token-only connection.
+
+Badge fallback is allowed when SCITT headers are completely absent or no SCITT
+verifier is configured. Once SCITT evidence is presented to a configured
+verifier, a status-token failure is final and cannot downgrade to badge.
+Outgoing suppliers emit a receipt only alongside a fresh, subject-matching
+status token.
+
 SCITT caches use `Mutex` because they are short in-memory critical sections
 with no suspension. `SCITTHeaderSupplier` uses an actor because it fetches
-artifacts and verifies them asynchronously.
+artifacts and verifies them asynchronously. Root-key lookup remains synchronous
+behind `Mutex`, while a dedicated actor single-flights network refreshes.
+The SCITT caches use bounded array-backed entries to avoid the same pinned
+regular-WASI `Dictionary` runtime defect while preserving insertion-order
+eviction.
+
+### Shared-state review matrix
+
+| Logical state | Native storage / isolation | WASM storage / isolation | Embedded storage / isolation | Read / mutation / release |
+| --- | --- | --- | --- | --- |
+| Badge cache | `Mutex<Cache.State>` | `Mutex<Cache.State>` | `Mutex<Cache.State>` | `withLock` helpers / `withLock` helpers / owner lifetime |
+| SCITT receipt cache | `Mutex<State>` | `Mutex<State>` | API unavailable | `withLock` / `withLock` / owner lifetime |
+| SCITT status-token cache | `Mutex<State>` | `Mutex<State>` | API unavailable | `withLock` / `withLock` / owner lifetime |
+| SCITT verification cache | `Mutex<State>` | `Mutex<State>` | API unavailable | `withLock` / `withLock` / owner lifetime |
+| SCITT key refresh | actor plus `Mutex<State>` snapshot | actor plus `Mutex<State>` snapshot | API unavailable | actor access / actor plus `withLock` / task completion |
+
+No mutex critical section performs `await`, I/O, or an external callback.
+
+CBOR and DER readers reject arithmetic overflow, duplicate CBOR map keys, and
+non-canonical DER lengths. COSE parsing keeps protected headers, payloads, and
+signatures as `Bytes` slices of the original input. Signature verification
+streams the CBOR `Sig_structure` into SHA-256 rather than materializing a
+concatenated copy. Request, response, certificate, key, SCITT, and transparency
+payloads use `Bytes`, so `Data` and `[UInt8]` storage are retained without an
+intermediate representation conversion. `copyBytes()` and `detached()` are the
+explicit ownership-copy operations. CSR DER encoding computes node lengths
+before writing and emits each final buffer once rather than concatenating
+intermediate arrays.

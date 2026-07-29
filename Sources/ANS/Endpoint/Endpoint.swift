@@ -59,7 +59,7 @@ public struct Endpoint: Sendable, Hashable {
     public let protocolKind: ProtocolKind
     public let transports: [TransportKind]
     public let metadataURL: URI?
-    public let metadataHash: String?
+    public let metadataHash: Fingerprint?
     public let documentationURL: URI?
     public let functions: [Function]
 
@@ -68,7 +68,7 @@ public struct Endpoint: Sendable, Hashable {
         protocolKind: ProtocolKind,
         transports: [TransportKind],
         metadataURL: URI? = nil,
-        metadataHash: String? = nil,
+        metadataHash: Fingerprint? = nil,
         documentationURL: URI? = nil,
         functions: [Function] = []
     ) {

@@ -16,15 +16,31 @@ public final class SCITTVerificationCache: Sendable {
     }
 
     public struct Configuration: Sendable, Hashable {
-        public static let defaults = Configuration(maxEntries: 1000, receiptTTL: .seconds(86_400))
+        public static let defaults = Configuration(uncheckedMaxEntries: 1000, receiptTTL: .seconds(86_400))
 
         public let maxEntries: Int
         public let receiptTTL: Duration
 
-        public init(maxEntries: Int = 1000, receiptTTL: Duration = .seconds(86_400)) {
-            self.maxEntries = max(0, maxEntries)
-            self.receiptTTL = receiptTTL < .zero ? .zero : receiptTTL
+        public init(maxEntries: Int = 1000, receiptTTL: Duration = .seconds(86_400)) throws(ConfigurationError) {
+            guard maxEntries >= 0 else {
+                throw .negativeMaxEntries
+            }
+            guard receiptTTL >= .zero else {
+                throw .negativeReceiptTTL
+            }
+            self.maxEntries = maxEntries
+            self.receiptTTL = receiptTTL
         }
+
+        private init(uncheckedMaxEntries maxEntries: Int, receiptTTL: Duration) {
+            self.maxEntries = maxEntries
+            self.receiptTTL = receiptTTL
+        }
+    }
+
+    public enum ConfigurationError: Error, Sendable, Equatable {
+        case negativeMaxEntries
+        case negativeReceiptTTL
     }
 
     public struct CachedOutcome: Sendable, Hashable {
@@ -40,33 +56,33 @@ public final class SCITTVerificationCache: Sendable {
     }
 
     private struct ReceiptEntry: Sendable {
+        let hash: Bytes
         let receipt: VerifiedReceipt
         let expiresAt: Int64
     }
 
     private struct TokenEntry: Sendable {
+        let hash: Bytes
         let token: VerifiedStatusToken
         let expiresAt: Int64
     }
 
     private struct OutcomeKey: Sendable, Hashable {
         let context: OutcomeContext
-        let tokenHash: [UInt8]
-        let receiptHash: [UInt8]?
+        let tokenHash: Bytes
+        let receiptHash: Bytes?
     }
 
     private struct OutcomeEntry: Sendable {
+        let key: OutcomeKey
         let outcome: CachedOutcome
         let expiresAt: Int64
     }
 
     private struct State: Sendable {
-        var receipts: [[UInt8]: ReceiptEntry] = [:]
-        var receiptOrder: [[UInt8]] = []
-        var tokens: [[UInt8]: TokenEntry] = [:]
-        var tokenOrder: [[UInt8]] = []
-        var outcomes: [OutcomeKey: OutcomeEntry] = [:]
-        var outcomeOrder: [OutcomeKey] = []
+        var receipts: [ReceiptEntry] = []
+        var tokens: [TokenEntry] = []
+        var outcomes: [OutcomeEntry] = []
     }
 
     private let configuration: Configuration
@@ -93,12 +109,13 @@ public final class SCITTVerificationCache: Sendable {
         self.currentUnixTime = currentUnixTime
     }
 
-    public func verifiedReceipt(hash: [UInt8]) -> VerifiedReceipt? {
+    public func verifiedReceipt(hash: Bytes) -> VerifiedReceipt? {
         let now = currentUnixTime()
         return state.withLock { state in
-            guard let entry = state.receipts[hash] else {
+            guard let index = state.receipts.firstIndex(where: { $0.hash == hash }) else {
                 return nil
             }
+            let entry = state.receipts[index]
             guard now < entry.expiresAt else {
                 removeReceipt(hash, from: &state)
                 return nil
@@ -107,26 +124,30 @@ public final class SCITTVerificationCache: Sendable {
         }
     }
 
-    public func insertVerifiedReceipt(_ receipt: VerifiedReceipt, hash: [UInt8]) {
+    public func insertVerifiedReceipt(_ receipt: VerifiedReceipt, hash: Bytes) {
         let now = currentUnixTime()
         state.withLock { state in
-            if state.receipts[hash] == nil {
-                state.receiptOrder.append(hash)
-            }
-            state.receipts[hash] = ReceiptEntry(
+            let entry = ReceiptEntry(
+                hash: hash,
                 receipt: receipt,
                 expiresAt: SCITTClock.adding(now, SCITTClock.seconds(from: configuration.receiptTTL))
             )
+            if let index = state.receipts.firstIndex(where: { $0.hash == hash }) {
+                state.receipts[index] = entry
+            } else {
+                state.receipts.append(entry)
+            }
             evictReceipts(from: &state)
         }
     }
 
-    public func verifiedStatusToken(hash: [UInt8]) -> VerifiedStatusToken? {
+    public func verifiedStatusToken(hash: Bytes) -> VerifiedStatusToken? {
         let now = currentUnixTime()
         return state.withLock { state in
-            guard let entry = state.tokens[hash] else {
+            guard let index = state.tokens.firstIndex(where: { $0.hash == hash }) else {
                 return nil
             }
+            let entry = state.tokens[index]
             guard now < entry.expiresAt else {
                 removeToken(hash, from: &state)
                 return nil
@@ -136,16 +157,19 @@ public final class SCITTVerificationCache: Sendable {
     }
 
     @discardableResult
-    public func insertVerifiedStatusToken(_ token: VerifiedStatusToken, hash: [UInt8]) -> Bool {
-        guard let expiresAt = token.payload.expiresAt else {
+    public func insertVerifiedStatusToken(_ token: VerifiedStatusToken, hash: Bytes) -> Bool {
+        let expiresAt = token.payload.expiresAt
+        guard currentUnixTime() < expiresAt else {
             return false
         }
 
         state.withLock { state in
-            if state.tokens[hash] == nil {
-                state.tokenOrder.append(hash)
+            let entry = TokenEntry(hash: hash, token: token, expiresAt: expiresAt)
+            if let index = state.tokens.firstIndex(where: { $0.hash == hash }) {
+                state.tokens[index] = entry
+            } else {
+                state.tokens.append(entry)
             }
-            state.tokens[hash] = TokenEntry(token: token, expiresAt: expiresAt)
             evictTokens(from: &state)
         }
         return true
@@ -153,15 +177,16 @@ public final class SCITTVerificationCache: Sendable {
 
     public func outcome(
         context: OutcomeContext,
-        tokenHash: [UInt8],
-        receiptHash: [UInt8]?
+        tokenHash: Bytes,
+        receiptHash: Bytes?
     ) -> CachedOutcome? {
         let now = currentUnixTime()
         let key = OutcomeKey(context: context, tokenHash: tokenHash, receiptHash: receiptHash)
         return state.withLock { state in
-            guard let entry = state.outcomes[key] else {
+            guard let index = state.outcomes.firstIndex(where: { $0.key == key }) else {
                 return nil
             }
+            let entry = state.outcomes[index]
             guard now < entry.expiresAt else {
                 removeOutcome(key, from: &state)
                 return nil
@@ -174,8 +199,8 @@ public final class SCITTVerificationCache: Sendable {
     public func insertOutcome(
         _ outcome: CachedOutcome,
         context: OutcomeContext,
-        tokenHash: [UInt8],
-        receiptHash: [UInt8]?
+        tokenHash: Bytes,
+        receiptHash: Bytes?
     ) -> Bool {
         guard outcome.expiresAt > currentUnixTime() else {
             return false
@@ -183,10 +208,12 @@ public final class SCITTVerificationCache: Sendable {
 
         let key = OutcomeKey(context: context, tokenHash: tokenHash, receiptHash: receiptHash)
         state.withLock { state in
-            if state.outcomes[key] == nil {
-                state.outcomeOrder.append(key)
+            let entry = OutcomeEntry(key: key, outcome: outcome, expiresAt: outcome.expiresAt)
+            if let index = state.outcomes.firstIndex(where: { $0.key == key }) {
+                state.outcomes[index] = entry
+            } else {
+                state.outcomes.append(entry)
             }
-            state.outcomes[key] = OutcomeEntry(outcome: outcome, expiresAt: outcome.expiresAt)
             evictOutcomes(from: &state)
         }
         return true
@@ -195,16 +222,13 @@ public final class SCITTVerificationCache: Sendable {
     public func removeAll() {
         state.withLock { state in
             state.receipts.removeAll()
-            state.receiptOrder.removeAll()
             state.tokens.removeAll()
-            state.tokenOrder.removeAll()
             state.outcomes.removeAll()
-            state.outcomeOrder.removeAll()
         }
     }
 
-    public static func hash(_ bytes: [UInt8]) -> [UInt8] {
-        Array(SHA256.hash(data: bytes))
+    public static func hash(_ bytes: Bytes) -> Bytes {
+        Bytes(Array(SHA256.hash(bytes: bytes)))
     }
 
     private func evictReceipts(from state: inout State) {
@@ -212,10 +236,10 @@ public final class SCITTVerificationCache: Sendable {
             return
         }
         for _ in 0..<(state.receipts.count - configuration.maxEntries) {
-            guard !state.receiptOrder.isEmpty else {
+            guard !state.receipts.isEmpty else {
                 return
             }
-            removeReceipt(state.receiptOrder[0], from: &state)
+            state.receipts.removeFirst()
         }
     }
 
@@ -224,10 +248,10 @@ public final class SCITTVerificationCache: Sendable {
             return
         }
         for _ in 0..<(state.tokens.count - configuration.maxEntries) {
-            guard !state.tokenOrder.isEmpty else {
+            guard !state.tokens.isEmpty else {
                 return
             }
-            removeToken(state.tokenOrder[0], from: &state)
+            state.tokens.removeFirst()
         }
     }
 
@@ -236,26 +260,23 @@ public final class SCITTVerificationCache: Sendable {
             return
         }
         for _ in 0..<(state.outcomes.count - configuration.maxEntries) {
-            guard !state.outcomeOrder.isEmpty else {
+            guard !state.outcomes.isEmpty else {
                 return
             }
-            removeOutcome(state.outcomeOrder[0], from: &state)
+            state.outcomes.removeFirst()
         }
     }
 
-    private func removeReceipt(_ hash: [UInt8], from state: inout State) {
-        state.receipts.removeValue(forKey: hash)
-        state.receiptOrder.removeAll { $0 == hash }
+    private func removeReceipt(_ hash: Bytes, from state: inout State) {
+        state.receipts.removeAll { $0.hash == hash }
     }
 
-    private func removeToken(_ hash: [UInt8], from state: inout State) {
-        state.tokens.removeValue(forKey: hash)
-        state.tokenOrder.removeAll { $0 == hash }
+    private func removeToken(_ hash: Bytes, from state: inout State) {
+        state.tokens.removeAll { $0.hash == hash }
     }
 
     private func removeOutcome(_ key: OutcomeKey, from state: inout State) {
-        state.outcomes.removeValue(forKey: key)
-        state.outcomeOrder.removeAll { $0 == key }
+        state.outcomes.removeAll { $0.key == key }
     }
 }
 #endif

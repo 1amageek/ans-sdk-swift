@@ -3,26 +3,42 @@ import Synchronization
 
 public final class SCITTReceiptCache: Sendable {
     public struct Configuration: Sendable, Hashable {
-        public static let defaults = Configuration(maxEntries: 1000, ttl: .seconds(86_400))
+        public static let defaults = Configuration(uncheckedMaxEntries: 1000, ttl: .seconds(86_400))
 
         public let maxEntries: Int
         public let ttl: Duration
 
-        public init(maxEntries: Int = 1000, ttl: Duration = .seconds(86_400)) {
-            self.maxEntries = max(0, maxEntries)
-            self.ttl = ttl < .zero ? .zero : ttl
+        public init(maxEntries: Int = 1000, ttl: Duration = .seconds(86_400)) throws(ConfigurationError) {
+            guard maxEntries >= 0 else {
+                throw .negativeMaxEntries
+            }
+            guard ttl >= .zero else {
+                throw .negativeTTL
+            }
+            self.maxEntries = maxEntries
+            self.ttl = ttl
+        }
+
+        private init(uncheckedMaxEntries maxEntries: Int, ttl: Duration) {
+            self.maxEntries = maxEntries
+            self.ttl = ttl
         }
     }
 
+    public enum ConfigurationError: Error, Sendable, Equatable {
+        case negativeMaxEntries
+        case negativeTTL
+    }
+
     private struct Entry: Sendable {
+        let agentID: Agent.ID
         let receipt: VerifiedReceipt
         let insertedAt: Int64
         let expiresAt: Int64
     }
 
     private struct State: Sendable {
-        var entries: [Agent.ID: Entry] = [:]
-        var insertionOrder: [Agent.ID] = []
+        var entries: [Entry] = []
     }
 
     private let configuration: Configuration
@@ -44,9 +60,10 @@ public final class SCITTReceiptCache: Sendable {
     public func receipt(for agentID: Agent.ID) -> VerifiedReceipt? {
         let now = currentUnixTime()
         return state.withLock { state in
-            guard let entry = state.entries[agentID] else {
+            guard let index = state.entries.firstIndex(where: { $0.agentID == agentID }) else {
                 return nil
             }
+            let entry = state.entries[index]
             guard now < entry.expiresAt else {
                 remove(agentID, from: &state)
                 return nil
@@ -55,17 +72,21 @@ public final class SCITTReceiptCache: Sendable {
         }
     }
 
-    public func insert(_ receipt: VerifiedReceipt, for agentID: Agent.ID) {
+    public func insert(_ receipt: VerifiedReceipt) {
+        let agentID = receipt.subject.agentID
         let now = currentUnixTime()
         state.withLock { state in
-            if state.entries[agentID] == nil {
-                state.insertionOrder.append(agentID)
-            }
-            state.entries[agentID] = Entry(
+            let entry = Entry(
+                agentID: agentID,
                 receipt: receipt,
                 insertedAt: now,
                 expiresAt: SCITTClock.adding(now, SCITTClock.seconds(from: configuration.ttl))
             )
+            if let index = state.entries.firstIndex(where: { $0.agentID == agentID }) {
+                state.entries[index] = entry
+            } else {
+                state.entries.append(entry)
+            }
             evictOverflow(from: &state)
         }
     }
@@ -79,7 +100,6 @@ public final class SCITTReceiptCache: Sendable {
     public func removeAll() {
         state.withLock { state in
             state.entries.removeAll()
-            state.insertionOrder.removeAll()
         }
     }
 
@@ -90,17 +110,15 @@ public final class SCITTReceiptCache: Sendable {
 
         let overflow = state.entries.count - configuration.maxEntries
         for _ in 0..<overflow {
-            guard !state.insertionOrder.isEmpty else {
+            guard !state.entries.isEmpty else {
                 return
             }
-            let oldest = state.insertionOrder.removeFirst()
-            state.entries.removeValue(forKey: oldest)
+            state.entries.removeFirst()
         }
     }
 
     private func remove(_ agentID: Agent.ID, from state: inout State) {
-        state.entries.removeValue(forKey: agentID)
-        state.insertionOrder.removeAll { $0 == agentID }
+        state.entries.removeAll { $0.agentID == agentID }
     }
 }
 #endif

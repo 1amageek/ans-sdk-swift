@@ -3,20 +3,19 @@ import Crypto
 public struct TrustedSCITTKey: Sendable, Hashable, Identifiable {
     public let id: String
     public let name: String
-    public let keyID: [UInt8]
-    public let spkiDER: [UInt8]
+    public let keyID: Bytes
+    public let spkiDER: Bytes
     let publicKey: P256.Signing.PublicKey
 
     public init(rootKey: RootKey) throws(SCITTError) {
         try self.init(name: rootKey.name, keyID: rootKey.keyID, spkiDER: rootKey.spkiDER)
     }
 
-    public init(name: String, keyID: [UInt8], spkiDER: [UInt8]) throws(SCITTError) {
+    public init(name: String, keyID: Bytes, spkiDER: Bytes) throws(SCITTError) {
         guard keyID.count == 4 else {
             throw SCITTError.invalidToken("SCITT key id must be 4 bytes")
         }
-        let computed = Array(SHA256.hash(data: spkiDER).prefix(4))
-        guard computed == keyID else {
+        guard SHA256.hash(bytes: spkiDER).prefix(4).elementsEqual(keyID) else {
             throw SCITTError.invalidToken("SCITT key id does not match SHA-256(SPKI) prefix")
         }
 
@@ -25,10 +24,18 @@ public struct TrustedSCITTKey: Sendable, Hashable, Identifiable {
         self.keyID = keyID
         self.spkiDER = spkiDER
         do {
+#if canImport(FoundationEssentials) || canImport(Foundation)
             self.publicKey = try P256.Signing.PublicKey(derRepresentation: spkiDER)
+#else
+            self.publicKey = try P256.Signing.PublicKey(derRepresentation: spkiDER.arraySlice)
+#endif
         } catch {
             throw SCITTError.invalidToken("Invalid P-256 SPKI public key")
         }
+    }
+
+    public init(name: String, keyID: [UInt8], spkiDER: [UInt8]) throws(SCITTError) {
+        try self.init(name: name, keyID: Bytes(keyID), spkiDER: Bytes(spkiDER))
     }
 
     public static func == (lhs: TrustedSCITTKey, rhs: TrustedSCITTKey) -> Bool {
@@ -44,7 +51,7 @@ public struct TrustedSCITTKey: Sendable, Hashable, Identifiable {
 }
 
 public protocol SCITTKeyLookup: Sendable {
-    func key(for keyID: [UInt8]) throws(SCITTError) -> TrustedSCITTKey
+    func key(for keyID: Bytes) throws(SCITTError) -> TrustedSCITTKey
 }
 
 public struct SCITTKeyMergeResult: Sendable, Hashable {
@@ -92,7 +99,7 @@ public struct SCITTKeyStore: SCITTKeyLookup, Sendable, Hashable {
         try self.init(rootKeys: rootKeys)
     }
 
-    public func key(for keyID: [UInt8]) throws(SCITTError) -> TrustedSCITTKey {
+    public func key(for keyID: Bytes) throws(SCITTError) -> TrustedSCITTKey {
         let id = Hex.encode(keyID)
         guard let key = keys[id] else {
             throw SCITTError.unknownKeyID(keyID)
@@ -206,14 +213,18 @@ public struct SCITTKeyStore: SCITTKeyLookup, Sendable, Hashable {
 
 private extension String {
     func trimmingANSWhitespaceForKeyStore() -> String {
-        let bytes = Array(utf8)
-        var start = 0
-        var end = bytes.count
+        let bytes = utf8
+        var start = bytes.startIndex
+        var end = bytes.endIndex
         while start < end, bytes[start].isANSKeyStoreWhitespace {
-            start += 1
+            start = bytes.index(after: start)
         }
-        while end > start, bytes[end - 1].isANSKeyStoreWhitespace {
-            end -= 1
+        while end > start {
+            let previous = bytes.index(before: end)
+            guard bytes[previous].isANSKeyStoreWhitespace else {
+                break
+            }
+            end = previous
         }
         return String(decoding: bytes[start..<end], as: UTF8.self)
     }

@@ -1,9 +1,9 @@
-#if !hasFeature(Embedded)
 public protocol SCITTArtifactFetching: Sendable {
-    func receipt(agentID: Agent.ID) async throws(any Error) -> [UInt8]
-    func statusToken(agentID: Agent.ID) async throws(any Error) -> [UInt8]
-    func rootKeys() async throws(any Error) -> [RootKey]
+    func receipt(agentID: Agent.ID) async throws(ANSFailure) -> Bytes
+    func statusToken(agentID: Agent.ID) async throws(ANSFailure) -> Bytes
+    func rootKeys() async throws(ANSFailure) -> [RootKey]
 }
 
+#if !hasFeature(Embedded)
 extension TransparencyLogClient: SCITTArtifactFetching {}
 #endif

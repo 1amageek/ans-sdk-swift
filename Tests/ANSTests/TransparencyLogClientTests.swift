@@ -80,7 +80,7 @@ private actor RecordingTransport: Transport {
         self.response = response
     }
 
-    func send(_ request: Request) async throws(any Error) -> Response {
+    func send(_ request: Request) async throws(ANSFailure) -> Response {
         self.request = request
         return response
     }

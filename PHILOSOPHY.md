@@ -25,19 +25,26 @@ flowchart LR
 
 ## Foundation Model
 
-The `ANS` target is a single shared core. It uses standard-library values and
-`Crypto` for portable hashing. When `FoundationEssentials` is available, the SDK
-adds Data and JSON conveniences. When only `Foundation` is available, the same
-conveniences are compiled against the Foundation surface. The core public model
-does not make URLSession, FoundationNetworking, or platform certificate stores
-mandatory.
+The `ANS` target is a single shared core. `FoundationEssentials` is the preferred
+portable Data and serialization substrate, while `Crypto` supplies portable
+hashing and signatures. A `Foundation` import provides the same surface when it
+is the available module. SDKs without either surface retain standard-library
+array storage through the same `Bytes` value. None of these choices makes
+URLSession, FoundationNetworking, or platform certificate stores mandatory.
+
+Binary ownership is explicit. `Bytes` preserves the storage supplied by a host,
+and parsers retain bounded views into that storage. A copy is introduced only
+when a value must detach from a larger input or an external API requires a new
+owned representation. This keeps portability and predictable ownership aligned
+instead of treating zero-copy behavior as a platform optimization.
 
 ```mermaid
 flowchart TB
   Core["ANS core values"] --> Crypto["swift-crypto"]
   Core --> Verify["Badge verification"]
-  FoundationEssentials["FoundationEssentials available"] --> JSON["JSON/Data conveniences"]
-  Foundation["Foundation available"] --> JSON
+  FoundationEssentials["FoundationEssentials"] --> Bytes["Bytes / Data storage"]
+  Foundation["Foundation fallback"] --> Bytes
+  Bytes --> JSON["JSON serialization"]
   Runtime["Host runtime"] --> Transport["Transport protocol"]
   Transport --> Core
 ```

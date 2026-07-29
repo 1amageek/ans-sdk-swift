@@ -12,7 +12,7 @@ public struct SCITTOutgoingHeaders: Sendable, Hashable {
         self.statusTokenBase64 = statusTokenBase64
     }
 
-    public init(receipt: [UInt8], statusToken: [UInt8]) {
+    public init(receipt: Bytes, statusToken: Bytes) {
         self.receiptBase64 = receipt.isEmpty ? nil : Base64.encode(receipt)
         self.statusTokenBase64 = statusToken.isEmpty ? nil : Base64.encode(statusToken)
     }
@@ -48,17 +48,27 @@ public final class SCITTRefreshHandle: Sendable {
 public actor SCITTHeaderSupplier {
     public struct Configuration: Sendable, Hashable {
         public static let defaults = Configuration(
-            clockSkew: .seconds(30),
-            minimumRefreshInterval: .seconds(10)
+            uncheckedMinimumRefreshInterval: .seconds(10)
         )
 
-        public let clockSkew: Duration
         public let minimumRefreshInterval: Duration
 
-        public init(clockSkew: Duration = .seconds(30), minimumRefreshInterval: Duration = .seconds(10)) {
-            self.clockSkew = clockSkew < .zero ? .zero : clockSkew
-            self.minimumRefreshInterval = minimumRefreshInterval < .zero ? .zero : minimumRefreshInterval
+        public init(
+            minimumRefreshInterval: Duration = .seconds(10)
+        ) throws(ConfigurationError) {
+            guard minimumRefreshInterval > .zero else {
+                throw .nonPositiveMinimumRefreshInterval
+            }
+            self.minimumRefreshInterval = minimumRefreshInterval
         }
+
+        private init(uncheckedMinimumRefreshInterval minimumRefreshInterval: Duration) {
+            self.minimumRefreshInterval = minimumRefreshInterval
+        }
+    }
+
+    public enum ConfigurationError: Error, Sendable, Equatable {
+        case nonPositiveMinimumRefreshInterval
     }
 
     private let agentID: Agent.ID
@@ -67,11 +77,13 @@ public actor SCITTHeaderSupplier {
     private let configuration: Configuration
     private let currentUnixTime: @Sendable () -> Int64
 
-    private var receipt: [UInt8] = []
-    private var statusToken: [UInt8] = []
+    private var receipt: Bytes = []
+    private var receiptSubject: ReceiptSubject?
+    private var statusToken: Bytes = []
+    private var tokenSubject: ReceiptSubject?
     private var tokenExpiresAt: Int64?
     private var initialized = false
-    private var lastError: (any Error)?
+    private var lastError: ANSFailure?
 
     public init(
         agentID: Agent.ID,
@@ -92,52 +104,59 @@ public actor SCITTHeaderSupplier {
             do {
                 try await refreshNow()
             } catch {
-                lastError = error
+                lastError = ANSFailure(capturing: error)
             }
         }
 
         let now = currentUnixTime()
-        let freshToken: [UInt8]
+        let freshToken: Bytes
         if let tokenExpiresAt, now < tokenExpiresAt {
             freshToken = statusToken
         } else {
             freshToken = []
         }
-        return SCITTOutgoingHeaders(receipt: receipt, statusToken: freshToken)
+        let matchingReceipt: Bytes
+        if !freshToken.isEmpty, receiptSubject == tokenSubject {
+            matchingReceipt = receipt
+        } else {
+            matchingReceipt = []
+        }
+        return SCITTOutgoingHeaders(receipt: matchingReceipt, statusToken: freshToken)
     }
 
-    public func refreshNow() async throws(any Error) {
+    public func refreshNow() async throws(ANSFailure) {
         async let receiptBytes = artifacts.receipt(agentID: agentID)
         async let tokenBytes = artifacts.statusToken(agentID: agentID)
 
-        let fetchedReceipt: [UInt8]?
-        let receiptFetchError: (any Error)?
+        let fetchedReceipt: Bytes?
+        let receiptFetchError: ANSFailure?
         do {
             fetchedReceipt = try await receiptBytes
             receiptFetchError = nil
         } catch {
             fetchedReceipt = nil
-            receiptFetchError = error
+            receiptFetchError = ANSFailure(capturing: error)
         }
 
-        let fetchedToken: [UInt8]?
-        let tokenFetchError: (any Error)?
+        let fetchedToken: Bytes?
+        let tokenFetchError: ANSFailure?
         do {
             fetchedToken = try await tokenBytes
             tokenFetchError = nil
         } catch {
             fetchedToken = nil
-            tokenFetchError = error
+            tokenFetchError = ANSFailure(capturing: error)
         }
 
-        var refreshError: (any Error)?
+        var refreshError: ANSFailure?
+        var verifiedReceipt: VerifiedReceipt?
+        var verifiedToken: VerifiedStatusToken?
 
         if let fetchedReceipt {
             do {
-                _ = try await verifier.verifyReceipt(fetchedReceipt)
-                receipt = fetchedReceipt
+                verifiedReceipt = try await verifier.verifyReceipt(fetchedReceipt)
             } catch {
-                refreshError = error
+                refreshError = ANSFailure(capturing: error)
             }
         } else if let receiptFetchError {
             refreshError = receiptFetchError
@@ -145,14 +164,40 @@ public actor SCITTHeaderSupplier {
 
         if let fetchedToken {
             do {
-                let verifiedToken = try await verifier.verifyStatusToken(fetchedToken)
-                statusToken = fetchedToken
-                tokenExpiresAt = verifiedToken.payload.expiresAt
+                verifiedToken = try await verifier.verifyStatusToken(fetchedToken)
             } catch {
-                refreshError = error
+                refreshError = ANSFailure(capturing: error)
             }
         } else if let tokenFetchError {
             refreshError = tokenFetchError
+        }
+
+        if let verifiedToken {
+            if verifiedToken.payload.agentID == agentID {
+                statusToken = fetchedToken ?? []
+                tokenExpiresAt = verifiedToken.payload.expiresAt
+                tokenSubject = ReceiptSubject(
+                    agentID: verifiedToken.payload.agentID,
+                    name: verifiedToken.payload.name
+                )
+            } else {
+                refreshError = .scitt(.invalidToken("Status token agent_id does not match header supplier"))
+            }
+        }
+
+        if let verifiedReceipt {
+            if verifiedReceipt.subject.agentID != agentID {
+                refreshError = .scitt(.invalidToken("Receipt ansId does not match header supplier"))
+            } else if let tokenSubject, tokenSubject != verifiedReceipt.subject {
+                refreshError = .scitt(.invalidToken("Receipt subject does not match status token"))
+            } else {
+                receipt = fetchedReceipt ?? []
+                receiptSubject = verifiedReceipt.subject
+            }
+        }
+
+        if let receiptSubject, let tokenSubject, receiptSubject != tokenSubject {
+            refreshError = .scitt(.invalidToken("Receipt subject does not match status token"))
         }
 
         initialized = initialized || !statusToken.isEmpty
@@ -167,7 +212,7 @@ public actor SCITTHeaderSupplier {
         initialized && lastError == nil
     }
 
-    public func latestError() -> (any Error)? {
+    public func latestError() -> ANSFailure? {
         lastError
     }
 
@@ -186,7 +231,7 @@ public actor SCITTHeaderSupplier {
                 do {
                     try await self?.refreshNow()
                 } catch {
-                    await self?.record(error)
+                    await self?.record(ANSFailure(capturing: error))
                 }
             }
         }
@@ -197,13 +242,20 @@ public actor SCITTHeaderSupplier {
         guard let tokenExpiresAt else {
             return configuration.minimumRefreshInterval
         }
-        let remaining = max(0, tokenExpiresAt - currentUnixTime())
+        let now = currentUnixTime()
+        let remaining: Int64
+        if tokenExpiresAt <= now {
+            remaining = 0
+        } else {
+            let (difference, overflow) = tokenExpiresAt.subtractingReportingOverflow(now)
+            remaining = overflow ? Int64.max : difference
+        }
         let half = remaining / 2
         let seconds = max(SCITTClock.seconds(from: configuration.minimumRefreshInterval), half)
         return .seconds(seconds)
     }
 
-    private func record(_ error: any Error) {
+    private func record(_ error: ANSFailure) {
         lastError = error
     }
 }

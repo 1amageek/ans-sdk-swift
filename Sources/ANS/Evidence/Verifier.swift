@@ -30,7 +30,7 @@ public actor Verifier {
         host: Host,
         fingerprint: Fingerprint,
         policy: Policy = .badgeRequired
-    ) async throws(any Error) -> Outcome {
+    ) async throws(ANSFailure) -> Outcome {
         if let cachedOutcome = verifyFreshCache(host: host, fingerprint: fingerprint, policy: policy) {
             return cachedOutcome
         }
@@ -51,7 +51,7 @@ public actor Verifier {
         host: Host,
         certificate: CertificateIdentity,
         policy: Policy = .badgeRequired
-    ) async throws(any Error) -> Outcome {
+    ) async throws(ANSFailure) -> Outcome {
         if let cachedOutcome = verifyFreshServerCertificateCache(host: host, certificate: certificate, policy: policy) {
             return try await applyDANE(host: host, certificate: certificate, current: cachedOutcome)
         }
@@ -84,7 +84,7 @@ public actor Verifier {
     public func verifyClient(
         certificate: CertificateIdentity,
         policy: Policy = .badgeRequired
-    ) async throws(any Error) -> Outcome {
+    ) async throws(ANSFailure) -> Outcome {
         let host: Host
         let name: Name
         do {
@@ -125,22 +125,30 @@ public actor Verifier {
         headers: SCITTHeaders,
         policy: Policy = .badgeRequired,
         scittPolicy: SCITTPolicy = .withBadgeFallback
-    ) async throws(any Error) -> Outcome {
+    ) async throws(ANSFailure) -> Outcome {
+        var badgeFallback: Outcome?
         if scittPolicy == .badgeWithSCITTEnhancement {
             let badgeOutcome = try await verifyServer(host: host, certificate: certificate, policy: policy)
             guard badgeOutcome.allowsConnection, !headers.isEmpty else {
                 return badgeOutcome
             }
+            badgeFallback = badgeOutcome
         }
 
         guard !headers.isEmpty else {
             if scittPolicy == .requireSCITT {
-                throw SCITTError.missingHeaders
+                throw .scitt(.missingHeaders)
             }
             return try await verifyServer(host: host, certificate: certificate, policy: policy)
         }
         guard let scittConnectionVerifier else {
-            throw SCITTError.invalidToken("SCITT headers are present but no SCITT verifier is configured")
+            if scittPolicy == .requireSCITT {
+                throw .scitt(.invalidToken("SCITT headers are present but no SCITT verifier is configured"))
+            }
+            if let badgeFallback {
+                return badgeFallback
+            }
+            return try await verifyServer(host: host, certificate: certificate, policy: policy)
         }
         let outcome = try await scittConnectionVerifier.verify(
             headers: headers,
@@ -148,7 +156,7 @@ public actor Verifier {
             host: host,
             role: .server,
             receiptPolicy: scittPolicy.receiptPolicy
-        )
+        ).includingBadge(badgeFallback?.badge)
         guard outcome.allowsConnection else {
             return outcome
         }
@@ -160,22 +168,30 @@ public actor Verifier {
         headers: SCITTHeaders,
         policy: Policy = .badgeRequired,
         scittPolicy: SCITTPolicy = .withBadgeFallback
-    ) async throws(any Error) -> Outcome {
+    ) async throws(ANSFailure) -> Outcome {
+        var badgeFallback: Outcome?
         if scittPolicy == .badgeWithSCITTEnhancement {
             let badgeOutcome = try await verifyClient(certificate: certificate, policy: policy)
             guard badgeOutcome.allowsConnection, !headers.isEmpty else {
                 return badgeOutcome
             }
+            badgeFallback = badgeOutcome
         }
 
         guard !headers.isEmpty else {
             if scittPolicy == .requireSCITT {
-                throw SCITTError.missingHeaders
+                throw .scitt(.missingHeaders)
             }
             return try await verifyClient(certificate: certificate, policy: policy)
         }
         guard let scittConnectionVerifier else {
-            throw SCITTError.invalidToken("SCITT headers are present but no SCITT verifier is configured")
+            if scittPolicy == .requireSCITT {
+                throw .scitt(.invalidToken("SCITT headers are present but no SCITT verifier is configured"))
+            }
+            if let badgeFallback {
+                return badgeFallback
+            }
+            return try await verifyClient(certificate: certificate, policy: policy)
         }
         let host: Host
         do {
@@ -189,7 +205,7 @@ public actor Verifier {
             host: host,
             role: .identity,
             receiptPolicy: scittPolicy.receiptPolicy
-        )
+        ).includingBadge(badgeFallback?.badge)
         guard outcome.allowsConnection else {
             return outcome
         }
@@ -197,7 +213,7 @@ public actor Verifier {
     }
 
     @discardableResult
-    public func prefetch(host: Host) async throws(any Error) -> Badge? {
+    public func prefetch(host: Host) async throws(ANSFailure) -> Badge? {
         if let cached = cache?.entry(for: host) {
             return cached.badge
         }
@@ -278,13 +294,13 @@ public actor Verifier {
         host: Host,
         fingerprint: Fingerprint,
         policy: Policy,
-        cause: any Error
-    ) throws(any Error) -> Outcome {
+        cause: ANSFailure
+    ) throws(ANSFailure) -> Outcome {
         switch failurePolicy {
         case .failClosed:
             throw cause
         case .failOpen:
-            return .degraded(.verificationUnavailable)
+            return .degraded(.verificationUnavailable, evidence: nil)
         case .failOpenWithCache(let maximumStaleness):
             guard let outcome = verifyStaleCache(
                 host: host,
@@ -303,13 +319,13 @@ public actor Verifier {
         version: Version,
         certificate: CertificateIdentity,
         policy: Policy,
-        cause: any Error
-    ) throws(any Error) -> Outcome {
+        cause: ANSFailure
+    ) throws(ANSFailure) -> Outcome {
         switch failurePolicy {
         case .failClosed:
             throw cause
         case .failOpen:
-            return .degraded(.verificationUnavailable)
+            return .degraded(.verificationUnavailable, evidence: nil)
         case .failOpenWithCache(let maximumStaleness):
             guard let cache else {
                 throw cause
@@ -319,7 +335,7 @@ public actor Verifier {
             }
             let outcome = badgeVerifier.verifyClient(certificate: certificate, badge: entry.badge, policy: policy)
             if outcome.allowsConnection {
-                return .degraded(.staleCachedBadge)
+                return .degraded(.staleCachedBadge, evidence: .badge(entry.badge))
             }
             throw cause
         }
@@ -329,13 +345,13 @@ public actor Verifier {
         host: Host,
         certificate: CertificateIdentity,
         policy: Policy,
-        cause: any Error
-    ) throws(any Error) -> Outcome {
+        cause: ANSFailure
+    ) throws(ANSFailure) -> Outcome {
         switch failurePolicy {
         case .failClosed:
             throw cause
         case .failOpen:
-            return .degraded(.verificationUnavailable)
+            return .degraded(.verificationUnavailable, evidence: nil)
         case .failOpenWithCache(let maximumStaleness):
             guard let cache else {
                 throw cause
@@ -348,7 +364,7 @@ public actor Verifier {
                     policy: policy
                 )
                 if outcome.allowsConnection {
-                    return .degraded(.staleCachedBadge)
+                    return .degraded(.staleCachedBadge, evidence: .badge(entry.badge))
                 }
             }
             throw cause
@@ -373,14 +389,14 @@ public actor Verifier {
                 policy: policy
             )
             if outcome.allowsConnection {
-                return .degraded(.staleCachedBadge)
+                return .degraded(.staleCachedBadge, evidence: .badge(entry.badge))
             }
         }
 
         return nil
     }
 
-    private func applyDANE(host: Host, certificate: CertificateIdentity, current: Outcome) async throws(any Error) -> Outcome {
+    private func applyDANE(host: Host, certificate: CertificateIdentity, current: Outcome) async throws(ANSFailure) -> Outcome {
         guard danePolicy.shouldVerify else {
             return current
         }

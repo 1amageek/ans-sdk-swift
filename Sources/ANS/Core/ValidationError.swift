@@ -4,5 +4,7 @@ public enum ValidationError: Error, Sendable, Equatable {
     case invalidDisplayName
     case invalidDescription
     case missingIdentityCSRPEM
+    case missingAgentID
     case missingTransparencyLogBaseURI
+    case insecureTransport(URI)
 }

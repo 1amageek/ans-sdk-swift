@@ -1,23 +1,34 @@
 public struct RootKey: Sendable, Hashable, Identifiable {
     public let id: String
     public let name: String
-    public let keyID: [UInt8]
-    public let spkiDER: [UInt8]
+    public let keyID: Bytes
+    public let spkiDER: Bytes
     public let algorithm: WireValue
 
-    public init(id: String, spkiDER: [UInt8], algorithm: WireValue = WireValue("ES256")) {
+    public init(id: String, spkiDER: Bytes, algorithm: WireValue = WireValue("ES256")) throws(SCITTError) {
         self.id = id
         self.name = id
         do {
-            self.keyID = try Hex.decode(id)
+            self.keyID = Bytes(try Hex.decode(id))
         } catch {
-            self.keyID = []
+            throw .invalidToken("Invalid SCITT root key id")
+        }
+        guard keyID.count == 4 else {
+            throw .invalidToken("SCITT root key id must be 4 bytes")
         }
         self.spkiDER = spkiDER
         self.algorithm = algorithm
     }
 
-    public init(name: String, keyID: [UInt8], spkiDER: [UInt8], algorithm: WireValue = WireValue("ES256")) {
+    public init(
+        name: String,
+        keyID: Bytes,
+        spkiDER: Bytes,
+        algorithm: WireValue = WireValue("ES256")
+    ) throws(SCITTError) {
+        guard keyID.count == 4 else {
+            throw .invalidToken("SCITT root key id must be 4 bytes")
+        }
         self.id = Hex.encode(keyID)
         self.name = name
         self.keyID = keyID
@@ -30,9 +41,9 @@ public struct RootKey: Sendable, Hashable, Identifiable {
         guard parts.count == 3, !parts[0].isEmpty else {
             throw SCITTError.invalidToken("Invalid C2SP root key format")
         }
-        let keyID: [UInt8]
+        let keyID: Bytes
         do {
-            keyID = try Hex.decode(String(parts[1]))
+            keyID = Bytes(try Hex.decode(String(parts[1])))
         } catch {
             throw SCITTError.invalidToken("Invalid C2SP key id")
         }
@@ -40,17 +51,17 @@ public struct RootKey: Sendable, Hashable, Identifiable {
             throw SCITTError.invalidToken("Invalid C2SP key id length")
         }
 
-        var spkiDER: [UInt8]
+        var spkiDER: Bytes
         do {
             spkiDER = try Base64.decode(String(parts[2]))
         } catch {
             throw SCITTError.invalidToken("Invalid C2SP public key")
         }
         if spkiDER.first == 0x02 {
-            spkiDER.removeFirst()
+            spkiDER = spkiDER.slice(1..<spkiDER.count)
         }
 
-        self.init(name: String(parts[0]), keyID: keyID, spkiDER: spkiDER)
+        try self.init(name: String(parts[0]), keyID: keyID, spkiDER: spkiDER)
     }
 }
 
@@ -68,15 +79,19 @@ extension RootKey: Codable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let id = try container.decode(String.self, forKey: .id)
         let name = try container.decodeIfPresent(String.self, forKey: .name) ?? id
-        let keyID: [UInt8]
+        let keyID: Bytes
         do {
-            keyID = try container.decodeIfPresent([UInt8].self, forKey: .keyID) ?? Hex.decode(id)
+            keyID = try container.decodeIfPresent(Bytes.self, forKey: .keyID) ?? Bytes(Hex.decode(id))
         } catch {
             throw DecodingError.dataCorruptedError(forKey: .id, in: container, debugDescription: "\(error)")
         }
-        let spkiDER = try container.decode([UInt8].self, forKey: .spkiDER)
+        let spkiDER = try container.decode(Bytes.self, forKey: .spkiDER)
         let algorithm = try container.decodeIfPresent(WireValue.self, forKey: .algorithm) ?? WireValue("ES256")
-        self.init(name: name, keyID: keyID, spkiDER: spkiDER, algorithm: algorithm)
+        do {
+            try self.init(name: name, keyID: keyID, spkiDER: spkiDER, algorithm: algorithm)
+        } catch {
+            throw DecodingError.dataCorruptedError(forKey: .keyID, in: container, debugDescription: "\(error)")
+        }
     }
 
     public func encode(to encoder: Encoder) throws {

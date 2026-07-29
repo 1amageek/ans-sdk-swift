@@ -30,7 +30,7 @@ The registry client follows the public ANS REST API:
 
 | Requirement | Value |
 | --- | --- |
-| Swift tools version | Swift 6.3 or newer |
+| Swift tools version | Swift 6.4 snapshot `2026-07-17` or newer compatible 6.4 snapshot |
 | Product | `ANS` |
 | Module | `ANS` |
 | Test framework | Swift Testing |
@@ -40,6 +40,22 @@ The package is designed for Apple platforms, WebAssembly, Embedded Swift, and
 other Swift runtimes. The core does not require `URLSession`,
 `FoundationNetworking`, `DispatchQueue`, or platform certificate stores.
 Networking, DNS, and certificate extraction are supplied by the host runtime.
+
+## Binary Data
+
+`Bytes` is the common binary value used by transport, certificates, keys,
+transparency artifacts, and SCITT. It retains either `Data` or `[UInt8]`
+storage when those types are available, uses array storage on Embedded SDKs
+without a Data surface, and shares bounded slices without copying.
+
+```swift
+let request = Request(method: .post, uri: endpoint, body: Bytes(payloadData))
+let payload = response.body
+```
+
+Use `withUnsafeBytes` or `DataProtocol` for borrowed access. `copyBytes()` is an
+explicit materialization, while `detached()` intentionally gives a slice
+independent ownership when retaining the larger source would be undesirable.
 
 ## Installation
 
@@ -165,6 +181,9 @@ let endpoint = Endpoint(
     protocolKind: .mcp,
     transports: [.streamableHTTP],
     metadataURL: try URI(rawValue: "https://agent.example.com/.well-known/agent-card.json"),
+    metadataHash: try Fingerprint(
+        rawValue: "SHA256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    ),
     functions: [
         Function(id: "search", name: "Search", tags: ["retrieval"]),
     ]
@@ -185,6 +204,12 @@ print(pending.agent.id)
 print(pending.status as Any)
 print(pending.challenges)
 print(pending.dnsRecords)
+
+let page = try await registry.listAgents(
+    statuses: [.active, .deprecated],
+    host: host
+)
+print(page.items)
 ```
 
 Registration follows the same high-level flow used by the Go, Rust, and Java
@@ -226,7 +251,8 @@ let client = Client(
 )
 
 let transparencyLog = TransparencyLogClient(client: client)
-let badge = try await transparencyLog.badge(for: Agent.ID(rawValue: "agent-id"))
+let agentID = Agent.ID(rawValue: "00000000-0000-0000-0000-000000000001")
+let badge = try await transparencyLog.badge(for: agentID)
 let checkpoint = try await transparencyLog.checkpoint()
 let rootKeys = try await transparencyLog.rootKeys()
 
@@ -252,9 +278,10 @@ let outcome = BadgeVerifier().verifyServer(
     badge: badge
 )
 
-guard outcome == .verified else {
+guard case .verified(.badge(let verifiedBadge)) = outcome else {
     throw VerificationFailed(outcome: outcome)
 }
+print(verifiedBadge.host)
 ```
 
 ### Async Badge Verification
@@ -264,8 +291,12 @@ custom provider.
 
 ```swift
 struct MyBadgeProvider: BadgeProviding {
-    func badge(for host: Host) async throws(any Error) -> Badge? {
-        try await fetchBadge(for: host)
+    func badge(for host: Host) async throws(ANSFailure) -> Badge? {
+        do {
+            return try await fetchBadge(for: host)
+        } catch {
+            throw ANSFailure(capturing: error)
+        }
     }
 }
 
@@ -283,10 +314,10 @@ let outcome = try await verifier.verifyServer(
 )
 
 switch outcome {
-case .verified:
-    print("verified")
-case .degraded(let reason):
-    print("degraded: \(reason)")
+case .verified(let evidence):
+    print("verified: \(evidence)")
+case .degraded(let reason, let evidence):
+    print("degraded: \(reason), evidence: \(String(describing: evidence))")
 case .notANSAgent:
     print("not an ANS agent")
 case .rejected(let reason):
@@ -328,22 +359,30 @@ SCITT policy modes:
 
 | Policy | Behavior |
 | --- | --- |
-| `SCITTPolicy.withBadgeFallback` | Verify SCITT when headers exist, otherwise use badge verification |
-| `SCITTPolicy.requireSCITT` | Require SCITT headers and reject missing headers |
-| `SCITTPolicy.badgeWithSCITTEnhancement` | Verify badge first and upgrade with SCITT when present |
+| `SCITTPolicy.withBadgeFallback` | Verify SCITT when headers exist; use badge only when headers are absent or no SCITT verifier is configured |
+| `SCITTPolicy.requireSCITT` | Require a valid status token; a receipt may be absent, but a presented receipt must verify |
+| `SCITTPolicy.badgeWithSCITTEnhancement` | Verify badge first and upgrade with SCITT; presented invalid SCITT evidence is not downgraded to badge |
+
+`ReceiptPolicy.optional` treats an invalid receipt as a failed enhancement,
+`ReceiptPolicy.strict` permits absence but rejects an invalid presented receipt,
+and `ReceiptPolicy.required` requires the receipt itself. A verified receipt is
+bound to the status token by the signed event's `ansId` and `ansName`.
 
 Agents can use `SCITTHeaderSupplier` to fetch, verify, cache, and publish their
 own outgoing SCITT headers:
 
 ```swift
 let supplier = SCITTHeaderSupplier(
-    agentID: Agent.ID(rawValue: "agent-id"),
+    agentID: Agent.ID(rawValue: "00000000-0000-0000-0000-000000000001"),
     artifacts: transparencyLog,
     verifier: scittVerifier
 )
 
 let headers = await supplier.currentHeaders().httpHeaders()
 ```
+
+The supplier never emits a receipt without a fresh status token and only emits
+both artifacts when their subjects match.
 
 ## Runtime Support
 
@@ -353,13 +392,16 @@ capability-based.
 | API surface | Apple platforms | WASM | Embedded Swift |
 | --- | --- | --- | --- |
 | Core values | Available | Available | Available |
+| `Bytes` and bounded slices | Available | Available | Available |
 | `Fingerprint.sha256(bytes:)` | Available | Available | Available |
+| Capability protocols | Available | Available | Available |
 | `BadgeVerifier` | Available | Available | Available |
-| `Cache` | Available with `Mutex` | Available with `Mutex` | Available with injected monotonic time |
+| `Cache` / `Caching` | Available with `Mutex` | Available with `Mutex` | Available with the same `Mutex` contract and injected monotonic time |
 | Codable / JSON helpers | Available | Available when Foundation surface exists | Not available |
-| Async transport clients | Available | Available | Not available |
-| Registry / Transparency clients | Available | Available | Not available |
-| SCITT async verification helpers | Available | Available | Not available |
+| Host-provided async adapters | Available | Available | Available through `Transport`, `DNSResolving`, `Registry`, and verification protocols |
+| Concrete JSON registry / transparency clients | Available | Available when Foundation surface exists | Not available |
+| SCITT policies and verification protocols | Available | Available | Available |
+| Foundation-backed SCITT verifier and background timers | Available | Available when the required clock/serialization surface exists | Not available |
 
 ## Features
 
@@ -457,19 +499,39 @@ let cache = Cache(configuration: try Cache.Configuration(
 ))
 ```
 
+Refresh callbacks return `Result`, so failures are returned to the caller
+instead of being discarded. Background refresh requires an `onFailures`
+handler. On Embedded Swift, construct `Cache` with a host monotonic clock:
+
+```swift
+let cache = Cache(
+    configuration: .defaults,
+    monotonicNanoseconds: firmwareMonotonicNanoseconds
+)
+```
+
 ## Error Handling
 
-Parsing and validation errors are typed:
+All public I/O and verification boundaries throw `ANSFailure`. The enum keeps
+domain failures distinct and prevents protocol implementations from erasing
+their contract to `any Error`.
 
 | Error type | Scope |
 | --- | --- |
+| `ANSFailure` | Public operation error algebra for transport, registry, DNS, verification, and SCITT boundaries |
 | `ParsingError` | Invalid `Name`, `Host`, `Version`, `URI`, fingerprint, or certificate-derived values |
 | `ValidationError` | Invalid request shape or missing required configuration |
+| `SerializationError` | JSON encoding or decoding failure |
 | `HTTPError` | Non-2xx registry or transparency-log response |
 | `CertificateError` | DER certificate parsing failure |
 | `CryptoError` | Key, DER, PEM, CSR, or signature operation failure |
 | `SCITTError` | SCITT token, receipt, root-key, or header failure |
 | `AgentClientError` | Agent request verification or response failure |
+
+`ANSFailure.dependency(type:message:)` preserves external dependency failures.
+Embedded Swift uses explicit unavailable-metadata text for this case because
+runtime reflection is not provided; it still returns a failure and never a
+successful fallback value.
 
 Verification failures are represented as `Outcome` values whenever possible, so
 callers can distinguish absence, degradation, and rejection.
@@ -479,20 +541,35 @@ callers can distinguish absence, degradation, and rejection.
 Run the Swift Testing suite with Xcode:
 
 ```bash
-xcodebuild test -scheme ans-sdk-swift -destination platform=macOS
+xcodebuild test \
+  -scheme ans-sdk-swift-Package \
+  -destination 'platform=macOS' \
+  -maximum-test-execution-time-allowance 60
 ```
 
-Build for WebAssembly:
+Build and run the WebAssembly behavior validation:
 
 ```bash
-swiftly run swift build --swift-sdk swift-6.3.1-RELEASE_wasm
+TOOLCHAINS=org.swift.64202607171a \
+  xcrun swift run \
+  --swift-sdk swift-6.4.x-DEVELOPMENT-SNAPSHOT-2026-07-17-a_wasm \
+  ANSPlatformValidation
 ```
 
 Build for Embedded Swift WebAssembly:
 
 ```bash
-swiftly run swift build --swift-sdk swift-6.3.1-RELEASE_wasm-embedded
+TOOLCHAINS=org.swift.64202607171a \
+  xcrun swift run \
+  --swift-sdk swift-6.4.x-DEVELOPMENT-SNAPSHOT-2026-07-17-a_wasm-embedded \
+  ANSEmbeddedPlatformValidation
 ```
+
+`ANSEmbeddedPlatformValidation` links the SDK's Unicode data tables. Both
+platform validation executables exercise actual
+P-256 signing, tamper rejection, SHA-256, protocol existential use, and
+concurrent cache reads and writes. A successful library-only compile is not a
+substitute for this executable validation.
 
 ## Design Notes
 
@@ -502,7 +579,12 @@ swiftly run swift build --swift-sdk swift-6.3.1-RELEASE_wasm-embedded
 - External effects are protocol boundaries: `Transport`, `DNSResolving`,
   `BadgeProviding`, `Registry`, and `TransparencyLog`.
 - `Cache` and SCITT caches use `Mutex` for short synchronous critical sections.
-- `Verifier` and `SCITTHeaderSupplier` are actors because they cross async I/O
-  boundaries.
+- Bounded array-backed cache indexes avoid a pinned Swift 6.4 regular-WASI
+  `Dictionary` runtime defect while preserving insertion-order eviction.
+- `Verifier`, `SCITTHeaderSupplier`, and the SCITT key-refresh coordinator use
+  actors because they cross async I/O boundaries or serialize an in-flight
+  refresh operation.
+- COSE parsing retains byte slices into the original input and hashes the
+  signature structure incrementally without concatenating the payload.
 - Concrete networking is intentionally outside the core package so hosts can
   provide URLSession, FoundationNetworking, embedded, WASI, or custom adapters.

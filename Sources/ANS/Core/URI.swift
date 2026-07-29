@@ -96,32 +96,40 @@ public extension URI {
     }
 
     static func percentEncode(_ value: String) -> String {
-        let allowed = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~".utf8)
         var output: [UInt8] = []
+        output.reserveCapacity(value.utf8.count)
         for byte in value.utf8 {
-            if allowed.contains(byte) {
+            if byte.isURIUnreserved {
                 output.append(byte)
             } else {
-                let hex = Array(String(formatByte: byte).utf8)
                 output.append(37)
-                output.append(contentsOf: hex)
+                output.append(Self.uppercaseHex[Int(byte >> 4)])
+                output.append(Self.uppercaseHex[Int(byte & 0x0F)])
             }
         }
         return String(decoding: output, as: UTF8.self)
     }
+
+    private static let uppercaseHex = Array("0123456789ABCDEF".utf8)
 }
 
 private extension String {
-    init(formatByte byte: UInt8) {
-        let table = Array("0123456789ABCDEF".utf8)
-        self = String(decoding: [table[Int(byte >> 4)], table[Int(byte & 0x0F)]], as: UTF8.self)
-    }
-
     func trimmingSuffix(_ suffix: String) -> String {
         guard hasSuffix(suffix) else {
             return self
         }
         return String(dropLast(suffix.count))
+    }
+}
+
+private extension UInt8 {
+    var isURIUnreserved: Bool {
+        switch self {
+        case 45, 46, 48...57, 65...90, 95, 97...122, 126:
+            return true
+        default:
+            return false
+        }
     }
 }
 

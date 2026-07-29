@@ -1,4 +1,3 @@
-#if !hasFeature(Embedded)
 public protocol Caching: Sendable {
     var count: Int { get }
 
@@ -15,4 +14,3 @@ public protocol Caching: Sendable {
     func invalidate(host: Host, version: Version)
     func removeAll()
 }
-#endif

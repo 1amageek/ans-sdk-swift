@@ -1,8 +1,7 @@
 public struct SCITTCertificateEntry: Sendable, Hashable {
     public enum Kind: String, Sendable, Hashable {
-        case server = "x509-dv-server"
-        case identity = "x509-ov-client"
-        case unknown
+        case server = "X509-DV-SERVER"
+        case identity = "X509-OV-CLIENT"
     }
 
     public let fingerprint: Fingerprint

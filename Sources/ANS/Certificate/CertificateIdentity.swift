@@ -3,16 +3,16 @@ public struct CertificateIdentity: Sendable, Hashable {
     public let dnsNames: [String]
     public let uriNames: [String]
     public let fingerprint: Fingerprint
-    public let derBytes: [UInt8]?
-    public let subjectPublicKeyInfoBytes: [UInt8]?
+    public let derBytes: Bytes?
+    public let subjectPublicKeyInfoBytes: Bytes?
 
     public init(
         commonName: String? = nil,
         dnsNames: [String] = [],
         uriNames: [String] = [],
         fingerprint: Fingerprint,
-        derBytes: [UInt8]? = nil,
-        subjectPublicKeyInfoBytes: [UInt8]? = nil
+        derBytes: Bytes? = nil,
+        subjectPublicKeyInfoBytes: Bytes? = nil
     ) {
         self.commonName = commonName
         self.dnsNames = dnsNames
@@ -22,7 +22,7 @@ public struct CertificateIdentity: Sendable, Hashable {
         self.subjectPublicKeyInfoBytes = subjectPublicKeyInfoBytes
     }
 
-    public init(derBytes: [UInt8]) throws(CertificateError) {
+    public init(derBytes: Bytes) throws(CertificateError) {
         let fingerprint: Fingerprint
         do {
             fingerprint = try Fingerprint.sha256(bytes: derBytes)
@@ -38,6 +38,10 @@ public struct CertificateIdentity: Sendable, Hashable {
             derBytes: derBytes,
             subjectPublicKeyInfoBytes: parsed.subjectPublicKeyInfoBytes
         )
+    }
+
+    public init(derBytes: [UInt8]) throws(CertificateError) {
+        try self.init(derBytes: Bytes(derBytes))
     }
 
     public static func fromFingerprint(_ fingerprint: Fingerprint, commonName: String) -> CertificateIdentity {
@@ -96,14 +100,22 @@ private enum CertificateParser {
         var commonName: String?
         var dnsNames: [String]
         var uriNames: [String]
-        var subjectPublicKeyInfoBytes: [UInt8]
+        var subjectPublicKeyInfoBytes: Bytes
     }
 
-    static func parse(_ der: [UInt8]) throws(CertificateError) -> Parsed {
+    static func parse(_ der: Bytes) throws(CertificateError) -> Parsed {
         var certificate = DERReader(der)
         let certificateSequence = try certificate.read(tag: 0x30, name: "certificate")
+        guard certificate.isAtEnd else {
+            throw .invalidDER("Trailing bytes after certificate")
+        }
         var certificateBody = DERReader(certificateSequence.content)
         let tbsCertificate = try certificateBody.read(tag: 0x30, name: "tbsCertificate")
+        _ = try certificateBody.read(tag: 0x30, name: "signatureAlgorithm")
+        _ = try certificateBody.read(tag: 0x03, name: "signatureValue")
+        guard certificateBody.isAtEnd else {
+            throw .invalidDER("Trailing fields in certificate")
+        }
         var tbs = DERReader(tbsCertificate.content)
 
         if tbs.peekTag() == 0xA0 {
@@ -115,7 +127,7 @@ private enum CertificateParser {
         _ = try tbs.readElement(name: "issuer")
         _ = try tbs.readElement(name: "validity")
         let subject = try tbs.read(tag: 0x30, name: "subject")
-        let commonName = parseCommonName(subject.content)
+        let commonName = try parseCommonName(subject.content)
         let subjectPublicKeyInfo = try tbs.read(tag: 0x30, name: "subjectPublicKeyInfo")
 
         var dnsNames: [String] = []
@@ -125,7 +137,7 @@ private enum CertificateParser {
             guard element.tag == 0xA3 else {
                 continue
             }
-            let names = parseSubjectAlternativeNames(element.content)
+            let names = try parseSubjectAlternativeNames(element.content)
             dnsNames.append(contentsOf: names.dnsNames)
             uriNames.append(contentsOf: names.uriNames)
         }
@@ -134,68 +146,74 @@ private enum CertificateParser {
             commonName: commonName,
             dnsNames: dnsNames,
             uriNames: uriNames,
-            subjectPublicKeyInfoBytes: subjectPublicKeyInfo.fullBytes.array
+            subjectPublicKeyInfoBytes: subjectPublicKeyInfo.fullBytes
         )
     }
 
-    private static func parseCommonName(_ subjectBytes: ByteSlice) -> String? {
-        do {
-            var subject = DERReader(subjectBytes)
-            while !subject.isAtEnd {
-                let set = try subject.read(tag: 0x31, name: "relativeDistinguishedName")
-                var setReader = DERReader(set.content)
-                while !setReader.isAtEnd {
-                    let attribute = try setReader.read(tag: 0x30, name: "attribute")
-                    var attributeReader = DERReader(attribute.content)
-                    let oid = try attributeReader.read(tag: 0x06, name: "attribute oid")
-                    let value = try attributeReader.readElement(name: "attribute value")
-                    if oid.content.elementsEqual([0x55, 0x04, 0x03]) {
-                        return string(from: value)
-                    }
+    private static func parseCommonName(_ subjectBytes: Bytes) throws(CertificateError) -> String? {
+        var subject = DERReader(subjectBytes)
+        while !subject.isAtEnd {
+            let set = try subject.read(tag: 0x31, name: "relativeDistinguishedName")
+            var setReader = DERReader(set.content)
+            while !setReader.isAtEnd {
+                let attribute = try setReader.read(tag: 0x30, name: "attribute")
+                var attributeReader = DERReader(attribute.content)
+                let oid = try attributeReader.read(tag: 0x06, name: "attribute oid")
+                let value = try attributeReader.readElement(name: "attribute value")
+                guard attributeReader.isAtEnd else {
+                    throw .invalidDER("Trailing fields in subject attribute")
+                }
+                if oid.content.elementsEqual([0x55, 0x04, 0x03]) {
+                    return string(from: value)
                 }
             }
-        } catch {
-            return nil
         }
         return nil
     }
 
-    private static func parseSubjectAlternativeNames(_ explicitBytes: ByteSlice) -> (dnsNames: [String], uriNames: [String]) {
-        do {
-            var explicit = DERReader(explicitBytes)
-            let extensions = try explicit.read(tag: 0x30, name: "extensions")
-            var extensionReader = DERReader(extensions.content)
-            var dnsNames: [String] = []
-            var uriNames: [String] = []
+    private static func parseSubjectAlternativeNames(
+        _ explicitBytes: Bytes
+    ) throws(CertificateError) -> (dnsNames: [String], uriNames: [String]) {
+        var explicit = DERReader(explicitBytes)
+        let extensions = try explicit.read(tag: 0x30, name: "extensions")
+        guard explicit.isAtEnd else {
+            throw .invalidDER("Trailing fields after extensions")
+        }
+        var extensionReader = DERReader(extensions.content)
+        var dnsNames: [String] = []
+        var uriNames: [String] = []
 
-            while !extensionReader.isAtEnd {
-                let ext = try extensionReader.read(tag: 0x30, name: "extension")
-                var extReader = DERReader(ext.content)
-                let oid = try extReader.read(tag: 0x06, name: "extension oid")
-                if extReader.peekTag() == 0x01 {
-                    _ = try extReader.readElement(name: "critical")
-                }
-                let value = try extReader.read(tag: 0x04, name: "extension value")
-                guard oid.content.elementsEqual([0x55, 0x1D, 0x11]) else {
-                    continue
-                }
+        while !extensionReader.isAtEnd {
+            let ext = try extensionReader.read(tag: 0x30, name: "extension")
+            var extReader = DERReader(ext.content)
+            let oid = try extReader.read(tag: 0x06, name: "extension oid")
+            if extReader.peekTag() == 0x01 {
+                _ = try extReader.readElement(name: "critical")
+            }
+            let value = try extReader.read(tag: 0x04, name: "extension value")
+            guard extReader.isAtEnd else {
+                throw .invalidDER("Trailing fields in extension")
+            }
+            guard oid.content.elementsEqual([0x55, 0x1D, 0x11]) else {
+                continue
+            }
 
-                var san = DERReader(value.content)
-                let names = try san.read(tag: 0x30, name: "subjectAltName")
-                var namesReader = DERReader(names.content)
-                while !namesReader.isAtEnd {
-                    let name = try namesReader.readElement(name: "generalName")
-                    if name.tag == 0x82 {
-                        dnsNames.append(String(decoding: name.content, as: UTF8.self))
-                    } else if name.tag == 0x86 {
-                        uriNames.append(String(decoding: name.content, as: UTF8.self))
-                    }
+            var san = DERReader(value.content)
+            let names = try san.read(tag: 0x30, name: "subjectAltName")
+            guard san.isAtEnd else {
+                throw .invalidDER("Trailing fields in subjectAltName")
+            }
+            var namesReader = DERReader(names.content)
+            while !namesReader.isAtEnd {
+                let name = try namesReader.readElement(name: "generalName")
+                if name.tag == 0x82 {
+                    dnsNames.append(String(decoding: name.content, as: UTF8.self))
+                } else if name.tag == 0x86 {
+                    uriNames.append(String(decoding: name.content, as: UTF8.self))
                 }
             }
-            return (dnsNames, uriNames)
-        } catch {
-            return ([], [])
         }
+        return (dnsNames, uriNames)
     }
 
     private static func string(from element: DERElement) -> String? {
@@ -218,24 +236,19 @@ private enum CertificateParser {
 
 private struct DERElement {
     let tag: UInt8
-    let content: ByteSlice
-    let fullBytes: ByteSlice
+    let content: Bytes
+    let fullBytes: Bytes
 }
 
 private struct DERReader {
-    private let bytes: ByteSlice
+    private let bytes: Bytes
     private var offset: Int
 
     var isAtEnd: Bool {
         offset >= bytes.count
     }
 
-    init(_ bytes: [UInt8]) {
-        self.bytes = ByteSlice(bytes)
-        self.offset = 0
-    }
-
-    init(_ bytes: ByteSlice) {
+    init(_ bytes: Bytes) {
         self.bytes = bytes
         self.offset = 0
     }
@@ -264,7 +277,7 @@ private struct DERReader {
         let tag = bytes[offset]
         offset += 1
         let length = try readLength(name: name)
-        guard offset + length <= bytes.count else {
+        guard offset <= bytes.count, length <= bytes.count - offset else {
             throw .invalidDER("Length exceeds input while reading \(name)")
         }
 
@@ -289,15 +302,22 @@ private struct DERReader {
         }
 
         let count = Int(first & 0x7F)
-        guard count > 0, count <= 4, offset + count <= bytes.count else {
+        guard count > 0,
+              count <= MemoryLayout<UInt64>.size,
+              offset <= bytes.count,
+              count <= bytes.count - offset,
+              bytes[offset] != 0 else {
             throw .invalidDER("Invalid length for \(name)")
         }
 
-        var length = 0
+        var length: UInt64 = 0
         for _ in 0..<count {
-            length = (length << 8) | Int(bytes[offset])
+            length = (length << 8) | UInt64(bytes[offset])
             offset += 1
         }
-        return length
+        guard length >= 128, length <= UInt64(Int.max) else {
+            throw .invalidDER("Non-canonical or overflowing length for \(name)")
+        }
+        return Int(length)
     }
 }

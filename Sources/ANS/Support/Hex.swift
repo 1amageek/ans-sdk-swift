@@ -1,19 +1,20 @@
 enum Hex {
+    private static let table = Array("0123456789abcdef".utf8)
+
     static func encode<Bytes: Sequence>(_ bytes: Bytes) -> String where Bytes.Element == UInt8 {
-        let table = Array("0123456789abcdef".utf8)
         var encoded: [UInt8] = []
         encoded.reserveCapacity(bytes.underestimatedCount * 2)
 
         for byte in bytes {
-            encoded.append(table[Int(byte >> 4)])
-            encoded.append(table[Int(byte & 0x0F)])
+            encoded.append(Self.table[Int(byte >> 4)])
+            encoded.append(Self.table[Int(byte & 0x0F)])
         }
 
         return String(decoding: encoded, as: UTF8.self)
     }
 
     static func decode(_ string: String) throws(ParsingError) -> [UInt8] {
-        let scalars = Array(string.utf8)
+        let scalars = string.utf8
         guard scalars.count.isMultiple(of: 2) else {
             throw ParsingError.invalidFingerprint(string)
         }
@@ -21,13 +22,17 @@ enum Hex {
         var bytes: [UInt8] = []
         bytes.reserveCapacity(scalars.count / 2)
 
-        var index = 0
-        while index < scalars.count {
-            guard let high = nibble(scalars[index]), let low = nibble(scalars[index + 1]) else {
+        var index = scalars.startIndex
+        while index != scalars.endIndex {
+            guard let high = nibble(scalars[index]) else {
+                throw ParsingError.invalidFingerprint(string)
+            }
+            index = scalars.index(after: index)
+            guard index != scalars.endIndex, let low = nibble(scalars[index]) else {
                 throw ParsingError.invalidFingerprint(string)
             }
             bytes.append((high << 4) | low)
-            index += 2
+            index = scalars.index(after: index)
         }
 
         return bytes

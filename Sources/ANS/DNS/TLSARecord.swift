@@ -22,14 +22,14 @@ public struct TLSARecord: Sendable, Hashable {
     public let usage: Usage
     public let selector: Selector
     public let matchingType: MatchingType
-    public let certificateAssociationData: [UInt8]
+    public let certificateAssociationData: Bytes
     public let dnssecSecure: Bool
 
     public init(
         usage: Usage,
         selector: Selector,
         matchingType: MatchingType,
-        certificateAssociationData: [UInt8],
+        certificateAssociationData: Bytes,
         dnssecSecure: Bool = false
     ) {
         self.usage = usage
@@ -39,7 +39,7 @@ public struct TLSARecord: Sendable, Hashable {
         self.dnssecSecure = dnssecSecure
     }
 
-    public init(rdata: [UInt8], dnssecSecure: Bool = false) throws(ParsingError) {
+    public init(rdata: Bytes, dnssecSecure: Bool = false) throws(ParsingError) {
         guard rdata.count >= 4 else {
             throw .invalidTLSARecord("TLSA record is too short")
         }
@@ -56,8 +56,12 @@ public struct TLSARecord: Sendable, Hashable {
         self.usage = usage
         self.selector = selector
         self.matchingType = matchingType
-        self.certificateAssociationData = Array(rdata.dropFirst(3))
+        self.certificateAssociationData = rdata.slice(3..<rdata.count)
         self.dnssecSecure = dnssecSecure
+    }
+
+    public init(rdata: [UInt8], dnssecSecure: Bool = false) throws(ParsingError) {
+        try self.init(rdata: Bytes(rdata), dnssecSecure: dnssecSecure)
     }
 
     public func matches(certificate: CertificateIdentity) -> Bool? {
@@ -65,7 +69,7 @@ public struct TLSARecord: Sendable, Hashable {
             return nil
         }
 
-        let selectedBytes: [UInt8]
+        let selectedBytes: Bytes
         switch selector {
         case .fullCertificate:
             guard let derBytes = certificate.derBytes else {
@@ -83,9 +87,9 @@ public struct TLSARecord: Sendable, Hashable {
         case .noHash:
             return selectedBytes == certificateAssociationData
         case .sha256:
-            return Array(SHA256.hash(data: selectedBytes)) == certificateAssociationData
+            return SHA256.hash(bytes: selectedBytes).elementsEqual(certificateAssociationData)
         case .sha512:
-            return Array(SHA512.hash(data: selectedBytes)) == certificateAssociationData
+            return SHA512.hash(bytes: selectedBytes).elementsEqual(certificateAssociationData)
         }
     }
 }

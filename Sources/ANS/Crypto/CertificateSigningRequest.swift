@@ -6,13 +6,13 @@ import Foundation
 import Crypto
 
 public struct CertificateSigningRequest: Sendable, Hashable {
-    public let der: [UInt8]
+    public let der: Bytes
 
     public var pem: String {
         PEM.encode(type: "CERTIFICATE REQUEST", der: der)
     }
 
-    public init(der: [UInt8]) {
+    public init(der: Bytes) {
         self.der = der
     }
 }
@@ -62,64 +62,64 @@ public struct CSRGenerator: CSRGenerating, Sendable {
             subjectAlternativeNames: subjectAlternativeNames,
             publicKeyDER: keyPair.publicKeyDER
         )
-        let request = try DER.sequence(
-            info
-                + signatureAlgorithm(for: keyPair.algorithm)
-                + DER.bitString(try keyPair.signature(for: info))
-        )
+        let request = DER.encode(try DER.sequence([
+            .encoded(info),
+            signatureAlgorithm(for: keyPair.algorithm),
+            DER.bitString(try keyPair.signature(for: info)),
+        ]))
         return CertificateSigningRequest(der: request)
     }
 
     private func certificationRequestInfo(
         commonName: String,
         subjectAlternativeNames: [SubjectAlternativeName],
-        publicKeyDER: [UInt8]
-    ) throws(CryptoError) -> [UInt8] {
-        try DER.sequence(
-            DER.integer(0)
-                + subject(commonName: commonName)
-                + publicKeyDER
-                + attributes(subjectAlternativeNames: subjectAlternativeNames)
-        )
+        publicKeyDER: Bytes
+    ) throws(CryptoError) -> Bytes {
+        DER.encode(try DER.sequence([
+            DER.integer(0),
+            subject(commonName: commonName),
+            .encoded(publicKeyDER),
+            attributes(subjectAlternativeNames: subjectAlternativeNames),
+        ]))
     }
 
-    private func subject(commonName: String) throws(CryptoError) -> [UInt8] {
-        try DER.sequence(
-            DER.set(
-                DER.sequence(
-                    DER.objectIdentifier(OID.commonName)
-                        + DER.utf8String(commonName)
-                )
-            )
-        )
+    private func subject(commonName: String) throws(CryptoError) -> DER.Node {
+        DER.sequence([
+            DER.set([
+                try DER.sequence([
+                    DER.objectIdentifier(OID.commonName),
+                    DER.utf8String(commonName),
+                ]),
+            ]),
+        ])
     }
 
-    private func attributes(subjectAlternativeNames: [SubjectAlternativeName]) throws(CryptoError) -> [UInt8] {
+    private func attributes(subjectAlternativeNames: [SubjectAlternativeName]) throws(CryptoError) -> DER.Node {
         guard !subjectAlternativeNames.isEmpty else {
-            return DER.taggedConstructed(0, content: [])
+            return DER.taggedConstructed(0, children: [])
         }
 
-        let generalNames = DER.sequence(subjectAlternativeNames.flatMap { $0.der })
-        let subjectAlternativeNameExtension = try DER.sequence(
-            DER.objectIdentifier(OID.subjectAlternativeName)
-                + DER.octetString(generalNames)
-        )
-        let extensions = DER.sequence(subjectAlternativeNameExtension)
-        let extensionRequest = try DER.sequence(
-            DER.objectIdentifier(OID.extensionRequest)
-                + DER.set(extensions)
-        )
-        return DER.taggedConstructed(0, content: extensionRequest)
+        let generalNames = DER.sequence(subjectAlternativeNames.map { $0.der })
+        let subjectAlternativeNameExtension = try DER.sequence([
+            DER.objectIdentifier(OID.subjectAlternativeName),
+            DER.octetString(encapsulating: generalNames),
+        ])
+        let extensions = DER.sequence([subjectAlternativeNameExtension])
+        let extensionRequest = try DER.sequence([
+            DER.objectIdentifier(OID.extensionRequest),
+            DER.set([extensions]),
+        ])
+        return DER.taggedConstructed(0, children: [extensionRequest])
     }
 
-    private func signatureAlgorithm(for algorithm: KeyPair.Algorithm) throws(CryptoError) -> [UInt8] {
+    private func signatureAlgorithm(for algorithm: KeyPair.Algorithm) throws(CryptoError) -> DER.Node {
         switch algorithm {
         case .p256:
-            return try DER.sequence(DER.objectIdentifier(OID.ecdsaWithSHA256))
+            return try DER.sequence([DER.objectIdentifier(OID.ecdsaWithSHA256)])
         case .p384:
-            return try DER.sequence(DER.objectIdentifier(OID.ecdsaWithSHA384))
+            return try DER.sequence([DER.objectIdentifier(OID.ecdsaWithSHA384)])
         case .p521:
-            return try DER.sequence(DER.objectIdentifier(OID.ecdsaWithSHA512))
+            return try DER.sequence([DER.objectIdentifier(OID.ecdsaWithSHA512)])
         }
     }
 }
@@ -128,12 +128,12 @@ private enum SubjectAlternativeName {
     case dns(String)
     case uri(String)
 
-    var der: [UInt8] {
+    var der: DER.Node {
         switch self {
         case .dns(let value):
-            return DER.taggedPrimitive(2, content: Array(value.utf8))
+            return DER.taggedPrimitive(2, utf8: value)
         case .uri(let value):
-            return DER.taggedPrimitive(6, content: Array(value.utf8))
+            return DER.taggedPrimitive(6, utf8: value)
         }
     }
 }

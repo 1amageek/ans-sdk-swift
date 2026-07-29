@@ -1,5 +1,3 @@
-#if !hasFeature(Embedded)
 public protocol Transport: Sendable {
-    func send(_ request: Request) async throws(any Error) -> Response
+    func send(_ request: Request) async throws(ANSFailure) -> Response
 }
-#endif

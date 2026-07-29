@@ -18,6 +18,7 @@ public enum Registration {
         public static let revoked = Self(rawValue: "REVOKED")
         public static let expired = Self(rawValue: "EXPIRED")
         public static let failed = Self(rawValue: "FAILED")
+        public static let all = Self(rawValue: "ALL")
     }
 
     public struct Request: Sendable, Hashable {

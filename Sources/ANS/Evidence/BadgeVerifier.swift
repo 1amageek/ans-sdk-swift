@@ -9,7 +9,7 @@ public struct BadgeVerifier: Sendable {
     ) -> Outcome {
         switch policy {
         case .pkiOnly:
-            return .verified
+            return .verified(.pki)
         case .badgeRequired:
             return verifyStrict(host: host, fingerprint: fingerprint, badge: badge)
         case .allowDeprecatedBadge:
@@ -51,7 +51,7 @@ public struct BadgeVerifier: Sendable {
         policy: Policy = .badgeRequired
     ) -> Outcome {
         guard policy != .pkiOnly else {
-            return .verified
+            return .verified(.pki)
         }
         guard let badge else {
             return .notANSAgent
@@ -66,6 +66,15 @@ public struct BadgeVerifier: Sendable {
             return .rejected(.fingerprintMismatch(expected: expectedFingerprint, actual: certificate.fingerprint))
         }
 
+        guard certificate.matches(host: badge.host) else {
+            do {
+                let certificateHost = try certificate.host()
+                return .rejected(.certificateHostMismatch(expected: badge.host, actual: certificateHost))
+            } catch {
+                return .rejected(.missingCertificateHost)
+            }
+        }
+
         let certificateName: Name
         do {
             certificateName = try certificate.ansName()
@@ -76,17 +85,20 @@ public struct BadgeVerifier: Sendable {
         guard let badgeName = badge.name else {
             return .rejected(.missingANSName)
         }
+        guard badgeName.host == badge.host else {
+            return .rejected(.badgeHostMismatch(expected: badgeName.host, actual: badge.host))
+        }
         guard certificateName == badgeName else {
             return .rejected(.ansNameMismatch(expected: badgeName, actual: certificateName))
         }
 
         if badge.status == .deprecated, policy == .allowDeprecatedBadge {
-            return .degraded(.deprecatedBadge)
+            return .degraded(.deprecatedBadge, evidence: .badge(badge))
         }
         if badge.status == .deprecated {
             return .rejected(.badgeStatusRejected(badge.status))
         }
-        return .verified
+        return .verified(.badge(badge))
     }
 
     private func verifyStrict(host: Host, fingerprint: Fingerprint, badge: Badge?) -> Outcome {
@@ -110,7 +122,7 @@ public struct BadgeVerifier: Sendable {
             return .rejected(.fingerprintMismatch(expected: expectedFingerprint, actual: fingerprint))
         }
 
-        return .verified
+        return .verified(.badge(badge))
     }
 
     private func verifyAllowingDeprecated(host: Host, fingerprint: Fingerprint, badge: Badge?) -> Outcome {
@@ -131,6 +143,6 @@ public struct BadgeVerifier: Sendable {
             return .rejected(.fingerprintMismatch(expected: expectedFingerprint, actual: fingerprint))
         }
 
-        return .degraded(.deprecatedBadge)
+        return .degraded(.deprecatedBadge, evidence: .badge(badge))
     }
 }

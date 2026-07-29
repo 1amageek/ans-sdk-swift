@@ -1,8 +1,3 @@
-#if canImport(FoundationEssentials)
-import FoundationEssentials
-#elseif canImport(Foundation)
-import Foundation
-#endif
 import Crypto
 
 public struct KeyPair: Sendable {
@@ -31,25 +26,25 @@ public struct KeyPair: Sendable {
         }
     }
 
-    public var privateKeyDER: [UInt8] {
+    public var privateKeyDER: Bytes {
         switch storage {
         case .p256(let privateKey):
-            return Array(privateKey.derRepresentation)
+            return Bytes(privateKey.derRepresentation)
         case .p384(let privateKey):
-            return Array(privateKey.derRepresentation)
+            return Bytes(privateKey.derRepresentation)
         case .p521(let privateKey):
-            return Array(privateKey.derRepresentation)
+            return Bytes(privateKey.derRepresentation)
         }
     }
 
-    public var publicKeyDER: [UInt8] {
+    public var publicKeyDER: Bytes {
         switch storage {
         case .p256(let privateKey):
-            return Array(privateKey.publicKey.derRepresentation)
+            return Bytes(privateKey.publicKey.derRepresentation)
         case .p384(let privateKey):
-            return Array(privateKey.publicKey.derRepresentation)
+            return Bytes(privateKey.publicKey.derRepresentation)
         case .p521(let privateKey):
-            return Array(privateKey.publicKey.derRepresentation)
+            return Bytes(privateKey.publicKey.derRepresentation)
         }
     }
 
@@ -73,15 +68,15 @@ public struct KeyPair: Sendable {
         self.storage = .p521(privateKey)
     }
 
-    func signature(for bytes: [UInt8]) throws(CryptoError) -> [UInt8] {
+    func signature(for bytes: Bytes) throws(CryptoError) -> Bytes {
         do {
             switch storage {
             case .p256(let privateKey):
-                return Array(try privateKey.signature(for: Data(bytes)).derRepresentation)
+                return Bytes(try privateKey.signature(for: SHA256.hash(bytes: bytes)).derRepresentation)
             case .p384(let privateKey):
-                return Array(try privateKey.signature(for: Data(bytes)).derRepresentation)
+                return Bytes(try privateKey.signature(for: SHA384.hash(bytes: bytes)).derRepresentation)
             case .p521(let privateKey):
-                return Array(try privateKey.signature(for: Data(bytes)).derRepresentation)
+                return Bytes(try privateKey.signature(for: SHA512.hash(bytes: bytes)).derRepresentation)
             }
         } catch {
             throw .signatureFailed

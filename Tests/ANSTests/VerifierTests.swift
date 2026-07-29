@@ -11,7 +11,7 @@ struct VerifierTests {
 
         let outcome = BadgeVerifier().verifyServer(host: host, fingerprint: fingerprint, badge: badge)
 
-        #expect(outcome == .verified)
+        #expect(outcome == .verified(.badge(badge)))
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -86,7 +86,7 @@ struct VerifierTests {
 
         let outcome = BadgeVerifier().verifyServer(host: host, certificate: certificate, badge: badge)
 
-        #expect(outcome == .verified)
+        #expect(outcome == .verified(.badge(badge)))
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -116,7 +116,14 @@ struct VerifierTests {
         let verifier = BadgeVerifier()
 
         #expect(verifier.verifyServer(host: host, fingerprint: fingerprint, badge: badge) == .rejected(.badgeStatusRejected(.deprecated)))
-        #expect(verifier.verifyServer(host: host, fingerprint: fingerprint, badge: badge, policy: .allowDeprecatedBadge) == .degraded(.deprecatedBadge))
+        #expect(
+            verifier.verifyServer(
+                host: host,
+                fingerprint: fingerprint,
+                badge: badge,
+                policy: .allowDeprecatedBadge
+            ) == .degraded(.deprecatedBadge, evidence: .badge(badge))
+        )
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -131,7 +138,7 @@ struct VerifierTests {
 
         let outcome = try await verifier.verifyServer(host: host, fingerprint: fingerprint)
 
-        #expect(outcome == .verified)
+        #expect(outcome == .verified(.badge(badge)))
         #expect(await provider.callCount() == 0)
     }
 
@@ -149,7 +156,7 @@ struct VerifierTests {
 
         let outcome = try await verifier.verifyServer(host: host, fingerprint: newFingerprint)
 
-        #expect(outcome == .verified)
+        #expect(outcome == .verified(.badge(newBadge)))
         #expect(await provider.callCount() == 1)
         #expect(cache.entry(for: host)?.badge == newBadge)
     }
@@ -171,7 +178,7 @@ struct VerifierTests {
 
         let outcome = try await verifier.verifyServer(host: host, fingerprint: fingerprint)
 
-        #expect(outcome == .degraded(.staleCachedBadge))
+        #expect(outcome == .degraded(.staleCachedBadge, evidence: .badge(badge)))
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -196,7 +203,7 @@ struct VerifierTests {
             )
             #expect(Bool(false))
         } catch {
-            #expect(error as? SCITTError == .missingHeaders)
+            #expect(error == .scitt(.missingHeaders))
         }
     }
 
@@ -221,13 +228,107 @@ struct VerifierTests {
             scittPolicy: .badgeWithSCITTEnhancement
         )
 
-        #expect(outcome == .verified)
+        #expect(outcome == .verified(.badge(badge)))
         #expect(await provider.callCount() == 1)
     }
-}
 
-private enum ProviderError: Error {
-    case unavailable
+    @Test(.timeLimit(.minutes(1)))
+    func scittHeadersUseBadgeWhenNoSCITTVerifierIsConfigured() async throws {
+        let host = try Host(rawValue: "agent.example.com")
+        let fingerprint = try Fingerprint.sha256(bytes: [1, 2, 3])
+        let certificate = CertificateIdentity.fromFingerprint(fingerprint, commonName: host.rawValue)
+        let badge = Badge(host: host, status: .active, serverFingerprint: fingerprint)
+        let provider = RecordingProvider(badge: badge)
+        let verifier = Verifier(provider: provider)
+
+        let outcome = try await verifier.verifyServerWithSCITT(
+            host: host,
+            certificate: certificate,
+            headers: SCITTHeaders(statusToken: [1]),
+            scittPolicy: .withBadgeFallback
+        )
+
+        #expect(outcome == .verified(.badge(badge)))
+        #expect(await provider.callCount() == 1)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func presentedInvalidSCITTDoesNotDowngradeToBadge() async throws {
+        let host = try Host(rawValue: "agent.example.com")
+        let fingerprint = try Fingerprint.sha256(bytes: [1, 2, 3])
+        let certificate = CertificateIdentity.fromFingerprint(fingerprint, commonName: host.rawValue)
+        let badge = Badge(host: host, status: .active, serverFingerprint: fingerprint)
+        let provider = RecordingProvider(badge: badge)
+        let verifier = Verifier(
+            provider: provider,
+            scittConnectionVerifier: SCITTConnectionVerifier(verifier: FailingSCITTVerifier())
+        )
+
+        do {
+            _ = try await verifier.verifyServerWithSCITT(
+                host: host,
+                certificate: certificate,
+                headers: SCITTHeaders(statusToken: [1]),
+                scittPolicy: .withBadgeFallback
+            )
+            #expect(Bool(false))
+        } catch {
+            #expect(error == .scitt(.invalidToken("test invalid token")))
+        }
+        #expect(await provider.callCount() == 0)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func badgeFirstEnhancementCarriesVerifiedBadgeIntoSCITTEvidence() async throws {
+        let host = try Host(rawValue: "agent.example.com")
+        let fingerprint = try Fingerprint.sha256(bytes: [1, 2, 3])
+        let certificate = CertificateIdentity.fromFingerprint(fingerprint, commonName: host.rawValue)
+        let badge = Badge(host: host, status: .active, serverFingerprint: fingerprint)
+        let token = try statusToken(host: host, fingerprint: fingerprint)
+        let verifier = Verifier(
+            provider: RecordingProvider(badge: badge),
+            scittConnectionVerifier: SCITTConnectionVerifier(
+                verifier: SuccessfulSCITTVerifier(token: token)
+            )
+        )
+
+        let outcome = try await verifier.verifyServerWithSCITT(
+            host: host,
+            certificate: certificate,
+            headers: SCITTHeaders(statusToken: [1]),
+            scittPolicy: .badgeWithSCITTEnhancement
+        )
+
+        guard case .verified(.scitt(_, .statusTokenVerified, let matched, let carriedBadge)) = outcome else {
+            #expect(Bool(false))
+            return
+        }
+        #expect(matched == fingerprint)
+        #expect(carriedBadge == badge)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func requireSCITTAcceptsValidStatusTokenWithoutReceipt() async throws {
+        let host = try Host(rawValue: "agent.example.com")
+        let fingerprint = try Fingerprint.sha256(bytes: [1, 2, 3])
+        let certificate = CertificateIdentity.fromFingerprint(fingerprint, commonName: host.rawValue)
+        let token = try statusToken(host: host, fingerprint: fingerprint)
+        let verifier = Verifier(
+            provider: RecordingProvider(badge: nil),
+            scittConnectionVerifier: SCITTConnectionVerifier(
+                verifier: SuccessfulSCITTVerifier(token: token)
+            )
+        )
+
+        let outcome = try await verifier.verifyServerWithSCITT(
+            host: host,
+            certificate: certificate,
+            headers: SCITTHeaders(statusToken: [1]),
+            scittPolicy: .requireSCITT
+        )
+
+        #expect(outcome.verificationTier == .statusTokenVerified)
+    }
 }
 
 private actor RecordingProvider: BadgeProviding {
@@ -238,7 +339,7 @@ private actor RecordingProvider: BadgeProviding {
         self.storedBadge = badge
     }
 
-    func badge(for host: Host) async throws(any Error) -> Badge? {
+    func badge(for host: Host) async throws(ANSFailure) -> Badge? {
         calls += 1
         return storedBadge
     }
@@ -249,7 +350,43 @@ private actor RecordingProvider: BadgeProviding {
 }
 
 private struct ThrowingProvider: BadgeProviding {
-    func badge(for host: Host) async throws(any Error) -> Badge? {
-        throw ProviderError.unavailable
+    func badge(for host: Host) async throws(ANSFailure) -> Badge? {
+        throw .dependency(type: "ProviderError", message: "unavailable")
     }
+}
+
+private struct SuccessfulSCITTVerifier: SCITTVerifying {
+    let token: VerifiedStatusToken
+
+    func verifyReceipt(_ bytes: Bytes) async throws(ANSFailure) -> VerifiedReceipt {
+        throw .scitt(.invalidToken("unexpected receipt"))
+    }
+
+    func verifyStatusToken(_ bytes: Bytes) async throws(ANSFailure) -> VerifiedStatusToken {
+        token
+    }
+}
+
+private struct FailingSCITTVerifier: SCITTVerifying {
+    func verifyReceipt(_ bytes: Bytes) async throws(ANSFailure) -> VerifiedReceipt {
+        throw .scitt(.invalidToken("unexpected receipt"))
+    }
+
+    func verifyStatusToken(_ bytes: Bytes) async throws(ANSFailure) -> VerifiedStatusToken {
+        throw .scitt(.invalidToken("test invalid token"))
+    }
+}
+
+private func statusToken(host: Host, fingerprint: Fingerprint) throws -> VerifiedStatusToken {
+    let payload = try StatusTokenPayload(
+        agentID: Agent.ID(rawValue: "00000000-0000-0000-0000-000000000001"),
+        name: Name(version: try Version("1.0.0"), host: host),
+        status: .active,
+        issuedAt: 100,
+        expiresAt: 200,
+        validServerCertificates: [
+            SCITTCertificateEntry(fingerprint: fingerprint, kind: .server),
+        ]
+    )
+    return try VerifiedStatusToken(payload: payload, keyID: [1, 2, 3, 4])
 }

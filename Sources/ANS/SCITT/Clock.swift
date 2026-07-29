@@ -10,7 +10,7 @@ public enum SCITTClock {
 #if canImport(FoundationEssentials) || canImport(Foundation)
         Int64(Date().timeIntervalSince1970)
 #else
-        0
+#error("ANS requires FoundationEssentials or Foundation for its default SCITT clock. Inject an explicit clock on unsupported platforms.")
 #endif
     }
 

@@ -1,13 +1,12 @@
 {
-  "originHash" : "b0338ec16781357abb5c3d49701a126c65fadc20e71c1b24d0ef8e39d0c16480",
+  "originHash" : "e73be60b11cddb8540daf30e2255f82d046188a68ef889234a8c8d7aeb16fcbf",
   "pins" : [
     {
       "identity" : "swift-asn1",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/1amageek/swift-asn1.git",
       "state" : {
-        "branch" : "main",
-        "revision" : "a9a5efd40eaf558a2bcd48d64b1d1646be686008"
+        "revision" : "5942b1c691c8c6c1d3b139a998d011f001774858"
       }
     },
     {
@@ -15,7 +14,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/1amageek/swift-crypto.git",
       "state" : {
-        "revision" : "65cc0779dbf34edf10dce27ddac6e60aeb258b71"
+        "revision" : "c53a8300fa9251dd5a9182f80c34d9badc871041"
       }
     }
   ],

@@ -1,6 +1,4 @@
-#if !hasFeature(Embedded)
 import Synchronization
-#endif
 
 public final class Cache {
     public struct Configuration: Sendable, Hashable {
@@ -61,12 +59,17 @@ public final class Cache {
         case negativeStaleRetention
     }
 
+    public enum RefreshError: Error, Sendable, Equatable {
+        case nonPositiveInterval
+    }
+
     public struct Entry: Sendable, Hashable {
         public let badge: Badge
         public let host: Host
         public let version: Version?
         public let fetchedAtNanoseconds: Int64
         public let expiresAtNanoseconds: Int64
+        fileprivate let revision: UInt64
 
         public func isExpired(at monotonicNanoseconds: Int64) -> Bool {
             monotonicNanoseconds >= expiresAtNanoseconds
@@ -99,19 +102,29 @@ public final class Cache {
         case hostVersion(Host, Version)
     }
 
+    private struct StoredEntry: Sendable {
+        let key: StorageKey
+        var value: Entry
+    }
+
+    private struct HostVersions: Sendable {
+        let host: Host
+        var versions: [Version]
+    }
+
+    // The pinned Swift 6.4 regular-WASI runtime traps while allocating Dictionary
+    // storage for ANS composite values. The configured entry limit bounds these
+    // array-backed indexes while keeping one storage contract on every target.
     private struct State: Sendable {
-        var entries: [StorageKey: Entry] = [:]
-        var versionsByHost: [Host: Set<Version>] = [:]
+        var entries: [StoredEntry] = []
+        var versionsByHost: [HostVersions] = []
+        var nextRevision: UInt64 = 0
     }
 
     private let configuration: Configuration
     private let monotonicNanoseconds: @Sendable () -> Int64
 
-#if hasFeature(Embedded)
-    private var storage = State()
-#else
     private let storage: Mutex<State>
-#endif
 
     public var count: Int {
         readStorage { state in
@@ -119,9 +132,11 @@ public final class Cache {
         }
     }
 
+#if !hasFeature(Embedded)
     public convenience init(configuration: Configuration = .defaults) {
         self.init(configuration: configuration, monotonicNanoseconds: Cache.defaultMonotonicNanoseconds())
     }
+#endif
 
     public init(
         configuration: Configuration,
@@ -129,9 +144,7 @@ public final class Cache {
     ) {
         self.configuration = configuration
         self.monotonicNanoseconds = monotonicNanoseconds
-#if !hasFeature(Embedded)
         self.storage = Mutex(State())
-#endif
     }
 
     public func entry(for host: Host) -> Entry? {
@@ -176,9 +189,10 @@ public final class Cache {
                 host: host,
                 version: nil,
                 fetchedAtNanoseconds: instant,
-                expiresAtNanoseconds: Self.adding(instant, Self.nanoseconds(from: configuration.defaultTTL))
+                expiresAtNanoseconds: Self.adding(instant, Self.nanoseconds(from: configuration.defaultTTL)),
+                revision: nextRevision(in: &state)
             )
-            state.entries[.host(host)] = entry
+            set(entry, for: .host(host), in: &state)
 
             if let version = badge.name?.version, badge.name?.host == host {
                 insert(badge, host: host, version: version, fetchedAt: instant, into: &state)
@@ -198,19 +212,31 @@ public final class Cache {
 
     public func setVersions(_ versions: [Version], for host: Host) {
         updateStorage { state in
-            state.versionsByHost[host] = Set(versions)
+            let nextVersions = versions.reduce(into: [Version]()) { result, version in
+                if !result.contains(version) {
+                    result.append(version)
+                }
+            }
+            let removedVersions = self.versions(for: host, in: state).filter { !nextVersions.contains($0) }
+            for version in removedVersions {
+                removeEntry(for: .hostVersion(host, version), from: &state)
+            }
+            setVersions(nextVersions, for: host, in: &state)
         }
     }
 
     public func invalidate(host: Host) {
         updateStorage { state in
-            remove(.host(host), from: &state)
-            guard let versions = state.versionsByHost.removeValue(forKey: host) else {
-                return
+            let keys = state.entries.map { $0.key }.filter { key in
+                switch key {
+                case .host(let candidate), .hostVersion(let candidate, _):
+                    candidate == host
+                }
             }
-            for version in versions {
-                remove(.hostVersion(host, version), from: &state)
+            for key in keys {
+                removeEntry(for: key, from: &state)
             }
+            setVersions([], for: host, in: &state)
         }
     }
 
@@ -231,9 +257,76 @@ public final class Cache {
         entry.shouldRefresh(threshold: configuration.refreshThreshold, at: monotonicNanoseconds())
     }
 
+    public func entriesNeedingRefresh() -> [Entry] {
+        let instant = monotonicNanoseconds()
+        return readStorage { state in
+            state.entries.map { $0.value }
+                .filter { entry in
+                    entry.isWithinStaleness(configuration.staleRetention, at: instant)
+                    && entry.shouldRefresh(threshold: configuration.refreshThreshold, at: instant)
+                }
+                .sorted { lhs, rhs in
+                    lhs.fetchedAtNanoseconds < rhs.fetchedAtNanoseconds
+                }
+        }
+    }
+
+    public func refreshExpiringEntries<Failure: Error & Sendable>(
+        _ refresh: @Sendable (Entry) async -> Result<Badge?, Failure>
+    ) async -> [Failure] {
+        let candidates = entriesNeedingRefresh()
+        var failures: [Failure] = []
+        for entry in candidates {
+            if Task.isCancelled {
+                return failures
+            }
+
+            switch await refresh(entry) {
+            case .success(let badge):
+                if let badge {
+                    replace(entry, with: badge)
+                }
+            case .failure(let failure):
+                failures.append(failure)
+            }
+        }
+        return failures
+    }
+
+#if !hasFeature(Embedded)
+    public func startBackgroundRefresh<Failure: Error & Sendable>(
+        interval: Duration = .seconds(60),
+        refresh: @escaping @Sendable (Entry) async -> Result<Badge?, Failure>,
+        onFailures: @escaping @Sendable ([Failure]) -> Void
+    ) throws(RefreshError) -> CacheRefreshHandle {
+        guard interval > .zero else {
+            throw .nonPositiveInterval
+        }
+        let task = Task { [self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: interval)
+                } catch {
+                    return
+                }
+
+                guard !Task.isCancelled else {
+                    return
+                }
+
+                let failures = await self.refreshExpiringEntries(refresh)
+                if !failures.isEmpty {
+                    onFailures(failures)
+                }
+            }
+        }
+        return CacheRefreshHandle(task: task)
+    }
+#endif
+
     private func entry(for key: StorageKey, at monotonicNanoseconds: Int64) -> Entry? {
         readStorage { state in
-            guard let entry = state.entries[key], !entry.isExpired(at: monotonicNanoseconds) else {
+            guard let entry = storedEntry(for: key, in: state), !entry.isExpired(at: monotonicNanoseconds) else {
                 return nil
             }
             return entry
@@ -250,7 +343,7 @@ public final class Cache {
         }
 
         return readStorage { state in
-            guard let entry = state.entries[key],
+            guard let entry = storedEntry(for: key, in: state),
                   entry.isWithinStaleness(maximumStaleness, at: monotonicNanoseconds) else {
                 return nil
             }
@@ -267,14 +360,14 @@ public final class Cache {
     ) -> [Entry] {
         var result: [Entry] = []
 
-        if let entry = state.entries[.host(host)],
+        if let entry = storedEntry(for: .host(host), in: state),
            includes(entry, at: monotonicNanoseconds, includeStale: includeStale, maximumStaleness: maximumStaleness) {
             result.append(entry)
         }
 
-        let versions = state.versionsByHost[host, default: []].sorted()
+        let versions = versions(for: host, in: state).sorted()
         for version in versions {
-            guard let entry = state.entries[.hostVersion(host, version)] else {
+            guard let entry = storedEntry(for: .hostVersion(host, version), in: state) else {
                 continue
             }
             guard includes(
@@ -318,17 +411,51 @@ public final class Cache {
             host: host,
             version: version,
             fetchedAtNanoseconds: fetchedAt,
-            expiresAtNanoseconds: Self.adding(fetchedAt, Self.nanoseconds(from: configuration.defaultTTL))
+            expiresAtNanoseconds: Self.adding(fetchedAt, Self.nanoseconds(from: configuration.defaultTTL)),
+            revision: nextRevision(in: &state)
         )
-        state.entries[.hostVersion(host, version)] = entry
-        state.versionsByHost[host, default: []].insert(version)
+        set(entry, for: .hostVersion(host, version), in: &state)
+        insertVersion(version, for: host, in: &state)
+    }
+
+    private func replace(_ entry: Entry, with badge: Badge) {
+        let instant = monotonicNanoseconds()
+        let key: StorageKey
+        if let version = entry.version {
+            key = .hostVersion(entry.host, version)
+        } else {
+            key = .host(entry.host)
+        }
+
+        updateStorage { state in
+            guard let current = storedEntry(for: key, in: state),
+                  current.revision == entry.revision else {
+                return
+            }
+            let revision = nextRevision(in: &state)
+            set(Entry(
+                badge: badge,
+                host: entry.host,
+                version: entry.version,
+                fetchedAtNanoseconds: instant,
+                expiresAtNanoseconds: Self.adding(instant, Self.nanoseconds(from: configuration.defaultTTL)),
+                revision: revision
+            ), for: key, in: &state)
+            if let version = entry.version {
+                insertVersion(version, for: entry.host, in: &state)
+            }
+            cleanup(&state, at: instant)
+        }
     }
 
     private func cleanup(_ state: inout State, at monotonicNanoseconds: Int64) {
-        for (key, entry) in state.entries where monotonicNanoseconds > Self.adding(
-            entry.expiresAtNanoseconds,
-            Self.nanoseconds(from: configuration.staleRetention)
-        ) {
+        let expiredKeys = state.entries.filter { storedEntry in
+            monotonicNanoseconds > Self.adding(
+                storedEntry.value.expiresAtNanoseconds,
+                Self.nanoseconds(from: configuration.staleRetention)
+            )
+        }.map { $0.key }
+        for key in expiredKeys {
             remove(key, from: &state)
         }
 
@@ -340,7 +467,7 @@ public final class Cache {
         let keys = state.entries
             .sorted { lhs, rhs in lhs.value.fetchedAtNanoseconds < rhs.value.fetchedAtNanoseconds }
             .prefix(overflow)
-            .map { element in element.key }
+            .map { $0.key }
 
         for key in keys {
             remove(key, from: &state)
@@ -348,30 +475,74 @@ public final class Cache {
     }
 
     private func remove(_ key: StorageKey, from state: inout State) {
-        state.entries.removeValue(forKey: key)
+        removeEntry(for: key, from: &state)
         guard case .hostVersion(let host, let version) = key else {
             return
         }
 
-        state.versionsByHost[host]?.remove(version)
-        if state.versionsByHost[host]?.isEmpty == true {
-            state.versionsByHost.removeValue(forKey: host)
+        removeVersion(version, for: host, from: &state)
+    }
+
+    private func storedEntry(for key: StorageKey, in state: State) -> Entry? {
+        guard let index = state.entries.firstIndex(where: { $0.key == key }) else {
+            return nil
+        }
+        return state.entries[index].value
+    }
+
+    private func set(_ entry: Entry, for key: StorageKey, in state: inout State) {
+        if let index = state.entries.firstIndex(where: { $0.key == key }) {
+            state.entries[index].value = entry
+        } else {
+            state.entries.append(StoredEntry(key: key, value: entry))
         }
     }
 
-#if hasFeature(Embedded)
-    private func readStorage<Value>(_ body: (State) -> Value) -> Value {
-        body(storage)
+    private func removeEntry(for key: StorageKey, from state: inout State) {
+        guard let index = state.entries.firstIndex(where: { $0.key == key }) else {
+            return
+        }
+        state.entries.remove(at: index)
     }
 
-    private func updateStorage<Value>(_ body: (inout State) -> Value) -> Value {
-        body(&storage)
+    private func versions(for host: Host, in state: State) -> [Version] {
+        guard let index = state.versionsByHost.firstIndex(where: { $0.host == host }) else {
+            return []
+        }
+        return state.versionsByHost[index].versions
     }
 
-    private static func defaultMonotonicNanoseconds() -> @Sendable () -> Int64 {
-        { 0 }
+    private func setVersions(_ versions: [Version], for host: Host, in state: inout State) {
+        if let index = state.versionsByHost.firstIndex(where: { $0.host == host }) {
+            if versions.isEmpty {
+                state.versionsByHost.remove(at: index)
+            } else {
+                state.versionsByHost[index].versions = versions
+            }
+        } else if !versions.isEmpty {
+            state.versionsByHost.append(HostVersions(host: host, versions: versions))
+        }
     }
-#else
+
+    private func insertVersion(_ version: Version, for host: Host, in state: inout State) {
+        var currentVersions = versions(for: host, in: state)
+        if !currentVersions.contains(version) {
+            currentVersions.append(version)
+            setVersions(currentVersions, for: host, in: &state)
+        }
+    }
+
+    private func removeVersion(_ version: Version, for host: Host, from state: inout State) {
+        let remainingVersions = versions(for: host, in: state).filter { $0 != version }
+        setVersions(remainingVersions, for: host, in: &state)
+    }
+
+    private func nextRevision(in state: inout State) -> UInt64 {
+        let revision = state.nextRevision
+        state.nextRevision &+= 1
+        return revision
+    }
+
     private func readStorage<Value>(_ body: (State) -> Value) -> Value {
         storage.withLock { state in
             body(state)
@@ -384,6 +555,7 @@ public final class Cache {
         }
     }
 
+#if !hasFeature(Embedded)
     private static func defaultMonotonicNanoseconds() -> @Sendable () -> Int64 {
         let clock = ContinuousClock()
         let origin = clock.now
@@ -419,6 +591,4 @@ public final class Cache {
     }
 }
 
-#if !hasFeature(Embedded)
 extension Cache: Caching {}
-#endif

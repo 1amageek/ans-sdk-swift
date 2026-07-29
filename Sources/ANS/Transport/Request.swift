@@ -9,13 +9,17 @@ public struct Request: Sendable, Hashable {
     public let method: Method
     public let uri: URI
     public let headers: [String: String]
-    public let body: [UInt8]
+    public let body: Bytes
 
-    public init(method: Method, uri: URI, headers: [String: String] = [:], body: [UInt8] = []) {
+    public init(method: Method, uri: URI, headers: [String: String] = [:], body: Bytes = []) {
         self.method = method
         self.uri = uri
         self.headers = headers
         self.body = body
+    }
+
+    public init(method: Method, uri: URI, headers: [String: String] = [:], body: [UInt8]) {
+        self.init(method: method, uri: uri, headers: headers, body: Bytes(body))
     }
 }
 

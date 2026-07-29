@@ -50,11 +50,11 @@ struct DNSTests {
 private struct StaticDNSResolver: DNSResolving {
     let records: [BadgeRecord]
 
-    func lookupBadgeRecords(for host: Host) async throws(any Error) -> DNSLookupResult<BadgeRecord> {
+    func lookupBadgeRecords(for host: Host) async throws(ANSFailure) -> DNSLookupResult<BadgeRecord> {
         .found(records)
     }
 
-    func lookupTLSARecords(for host: Host, port: UInt16) async throws(any Error) -> DNSLookupResult<TLSARecord> {
+    func lookupTLSARecords(for host: Host, port: UInt16) async throws(ANSFailure) -> DNSLookupResult<TLSARecord> {
         .notFound
     }
 }

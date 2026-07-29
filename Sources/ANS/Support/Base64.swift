@@ -7,86 +7,103 @@ public enum Base64 {
 
     private static let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
 
-    public static func encode(_ bytes: [UInt8]) -> String {
-        guard !bytes.isEmpty else {
-            return ""
-        }
-
+    public static func encode<Source: Sequence>(_ bytes: Source) -> String where Source.Element == UInt8 {
         var output: [UInt8] = []
-        output.reserveCapacity(((bytes.count + 2) / 3) * 4)
+        output.reserveCapacity(((bytes.underestimatedCount + 2) / 3) * 4)
 
-        var index = 0
-        while index < bytes.count {
-            let remaining = bytes.count - index
-            let first = bytes[index]
-            let second = remaining > 1 ? bytes[index + 1] : 0
-            let third = remaining > 2 ? bytes[index + 2] : 0
+        var iterator = bytes.makeIterator()
+        while let first = iterator.next() {
+            let secondValue = iterator.next()
+            let thirdValue = iterator.next()
+            let second = secondValue ?? 0
+            let third = thirdValue ?? 0
 
             output.append(alphabet[Int(first >> 2)])
             output.append(alphabet[Int(((first & 0x03) << 4) | (second >> 4))])
-            output.append(remaining > 1 ? alphabet[Int(((second & 0x0f) << 2) | (third >> 6))] : 61)
-            output.append(remaining > 2 ? alphabet[Int(third & 0x3f)] : 61)
-
-            index += 3
+            output.append(secondValue != nil ? alphabet[Int(((second & 0x0f) << 2) | (third >> 6))] : 61)
+            output.append(thirdValue != nil ? alphabet[Int(third & 0x3f)] : 61)
         }
 
         return String(decoding: output, as: UTF8.self)
     }
 
-    public static func decode(_ value: String) throws(DecodingError) -> [UInt8] {
-        let input = Array(value.utf8).filter { byte in
-            byte != 9 && byte != 10 && byte != 13 && byte != 32
-        }
-
-        guard !input.isEmpty else {
-            return []
-        }
-        guard input.count % 4 == 0 else {
-            throw .invalidLength
-        }
-
+    public static func decode(_ value: String) throws(DecodingError) -> Bytes {
         var output: [UInt8] = []
-        output.reserveCapacity((input.count / 4) * 3)
+        output.reserveCapacity((value.utf8.count / 4) * 3)
 
-        var index = 0
-        var sawPadding = false
-        while index < input.count {
-            let chunk = Array(input[index..<index + 4])
-            var values: [UInt8] = []
-            values.reserveCapacity(4)
+        var firstByte: UInt8 = 0
+        var secondByte: UInt8 = 0
+        var thirdByte: UInt8 = 0
+        var fourthByte: UInt8 = 0
+        var quartetCount = 0
+        var finished = false
 
-            for position in 0..<4 {
-                let byte = chunk[position]
-                if byte == 61 {
-                    sawPadding = true
-                    values.append(0)
-                    continue
-                }
-                guard !sawPadding else {
-                    throw .invalidPadding
-                }
-                values.append(try decodeSixBit(byte))
+        for byte in value.utf8 {
+            if byte == 9 || byte == 10 || byte == 13 || byte == 32 {
+                continue
             }
-
-            let first = (values[0] << 2) | (values[1] >> 4)
-            output.append(first)
-
-            if chunk[2] != 61 {
-                let second = ((values[1] & 0x0f) << 4) | (values[2] >> 2)
-                output.append(second)
-            } else if chunk[3] != 61 {
+            guard !finished else {
                 throw .invalidPadding
             }
 
-            if chunk[3] != 61 {
-                let third = ((values[2] & 0x03) << 6) | values[3]
-                output.append(third)
+            switch quartetCount {
+            case 0:
+                firstByte = byte
+            case 1:
+                secondByte = byte
+            case 2:
+                thirdByte = byte
+            default:
+                fourthByte = byte
+            }
+            quartetCount += 1
+            guard quartetCount == 4 else {
+                continue
             }
 
-            index += 4
+            guard firstByte != 61, secondByte != 61 else {
+                throw .invalidPadding
+            }
+            let firstValue = try decodeSixBit(firstByte)
+            let secondValue = try decodeSixBit(secondByte)
+            let thirdValue = thirdByte == 61 ? 0 : try decodeSixBit(thirdByte)
+            let fourthValue = fourthByte == 61 ? 0 : try decodeSixBit(fourthByte)
+
+            let first = (firstValue << 2) | (secondValue >> 4)
+            output.append(first)
+
+            if thirdByte != 61 {
+                let second = ((secondValue & 0x0f) << 4) | (thirdValue >> 2)
+                output.append(second)
+            } else {
+                guard fourthByte == 61, secondValue & 0x0f == 0 else {
+                    throw .invalidPadding
+                }
+                finished = true
+            }
+
+            if fourthByte != 61 {
+                guard thirdByte != 61 else {
+                    throw .invalidPadding
+                }
+                let third = ((thirdValue & 0x03) << 6) | fourthValue
+                output.append(third)
+            } else if thirdByte != 61 {
+                guard thirdValue & 0x03 == 0 else {
+                    throw .invalidPadding
+                }
+                finished = true
+            } else if !finished {
+                throw .invalidPadding
+            }
+
+            quartetCount = 0
         }
 
-        return output
+        guard quartetCount == 0 else {
+            throw .invalidLength
+        }
+        return Bytes(output)
     }
 
     private static func decodeSixBit(_ byte: UInt8) throws(DecodingError) -> UInt8 {

@@ -8,6 +8,7 @@ enum CBOR {
         case nestingLimitExceeded
         case collectionLimitExceeded
         case integerOverflow
+        case duplicateMapKey
     }
 
     enum Key: Sendable, Hashable {
@@ -18,7 +19,7 @@ enum CBOR {
     indirect enum Value: Sendable, Hashable {
         case unsigned(UInt64)
         case negative(Int64)
-        case bytes(ByteSlice)
+        case bytes(Bytes)
         case text(String)
         case array([Item])
         case map([Key: Item])
@@ -39,14 +40,7 @@ enum CBOR {
             }
         }
 
-        var bytesValue: [UInt8]? {
-            if case .bytes(let bytes) = self {
-                return bytes.array
-            }
-            return nil
-        }
-
-        var bytesSlice: ByteSlice? {
+        var bytesSlice: Bytes? {
             if case .bytes(let bytes) = self {
                 return bytes
             }
@@ -63,14 +57,14 @@ enum CBOR {
 
     struct Item: Sendable, Hashable {
         let value: Value
-        let raw: ByteSlice
+        let raw: Bytes
     }
 
     static func decode(_ bytes: [UInt8]) throws(Error) -> Item {
-        try decode(ByteSlice(bytes))
+        try decode(Bytes(bytes))
     }
 
-    static func decode(_ bytes: ByteSlice) throws(Error) -> Item {
+    static func decode(_ bytes: Bytes) throws(Error) -> Item {
         var decoder = Decoder(bytes: bytes)
         let item = try decoder.decodeItem(depth: 0)
         guard decoder.isAtEnd else {
@@ -79,18 +73,6 @@ enum CBOR {
         return item
     }
 
-    static func encodeSigStructure<ProtectedBytes: Collection, Payload: Collection>(
-        protectedBytes: ProtectedBytes,
-        payload: Payload
-    ) -> [UInt8] where ProtectedBytes.Element == UInt8, Payload.Element == UInt8 {
-        var output: [UInt8] = []
-        encodeArrayHeader(count: 4, into: &output)
-        encodeText("Signature1", into: &output)
-        encodeBytes(protectedBytes, into: &output)
-        encodeBytes([], into: &output)
-        encodeBytes(payload, into: &output)
-        return output
-    }
 }
 
 private struct Decoder {
@@ -98,10 +80,10 @@ private struct Decoder {
     private static let maximumArrayElements = 1024
     private static let maximumMapPairs = 256
 
-    private let bytes: ByteSlice
+    private let bytes: Bytes
     private var offset: Int = 0
 
-    init(bytes: ByteSlice) {
+    init(bytes: Bytes) {
         self.bytes = bytes
     }
 
@@ -159,7 +141,9 @@ private struct Decoder {
                 let keyItem = try decodeItem(depth: depth + 1)
                 let key = try mapKey(from: keyItem)
                 let item = try decodeItem(depth: depth + 1)
-                values[key] = item
+                guard values.updateValue(item, forKey: key) == nil else {
+                    throw .duplicateMapKey
+                }
             }
             value = .map(values)
         case 6:
@@ -167,7 +151,16 @@ private struct Decoder {
             let item = try decodeItem(depth: depth + 1)
             value = .tag(tag, item)
         case 7:
-            value = .simple(additional)
+            switch additional {
+            case 0...23:
+                value = .simple(additional)
+            case 24:
+                value = .simple(try readByte())
+            case 31:
+                throw .unsupportedIndefiniteLength
+            default:
+                throw .invalidType
+            }
         default:
             throw .invalidType
         }
@@ -212,7 +205,7 @@ private struct Decoder {
     }
 
     private mutating func readBigEndian(count: Int) throws(CBOR.Error) -> UInt64 {
-        guard offset + count <= bytes.count else {
+        guard count >= 0, offset <= bytes.count, count <= bytes.count - offset else {
             throw .truncated
         }
         var value: UInt64 = 0
@@ -223,8 +216,8 @@ private struct Decoder {
         return value
     }
 
-    private mutating func readBytes(length: Int) throws(CBOR.Error) -> ByteSlice {
-        guard offset + length <= bytes.count else {
+    private mutating func readBytes(length: Int) throws(CBOR.Error) -> Bytes {
+        guard length >= 0, offset <= bytes.count, length <= bytes.count - offset else {
             throw .truncated
         }
         let result = bytes.slice(offset..<offset + length)
@@ -248,7 +241,7 @@ private struct Decoder {
         }
     }
 
-    private static func isValidUTF8(_ bytes: ByteSlice) -> Bool {
+    private static func isValidUTF8(_ bytes: Bytes) -> Bool {
         var index = 0
         while index < bytes.count {
             let byte = bytes[index]
@@ -311,56 +304,14 @@ private struct Decoder {
         return true
     }
 
-    private static func isContinuation(_ bytes: ByteSlice, at index: Int) -> Bool {
+    private static func isContinuation(_ bytes: Bytes, at index: Int) -> Bool {
         isByte(bytes, at: index, in: 0x80...0xbf)
     }
 
-    private static func isByte(_ bytes: ByteSlice, at index: Int, in range: ClosedRange<UInt8>) -> Bool {
+    private static func isByte(_ bytes: Bytes, at index: Int, in range: ClosedRange<UInt8>) -> Bool {
         guard index < bytes.count else {
             return false
         }
         return range.contains(bytes[index])
-    }
-}
-
-extension CBOR {
-    static func encodeArrayHeader(count: Int, into output: inout [UInt8]) {
-        encodeHeader(major: 4, argument: UInt64(count), into: &output)
-    }
-
-    static func encodeText(_ text: String, into output: inout [UInt8]) {
-        let bytes = text.utf8
-        encodeHeader(major: 3, argument: UInt64(bytes.count), into: &output)
-        output.append(contentsOf: bytes)
-    }
-
-    static func encodeBytes<Bytes: Collection>(_ bytes: Bytes, into output: inout [UInt8]) where Bytes.Element == UInt8 {
-        encodeHeader(major: 2, argument: UInt64(bytes.count), into: &output)
-        output.append(contentsOf: bytes)
-    }
-
-    private static func encodeHeader(major: UInt8, argument: UInt64, into output: inout [UInt8]) {
-        let prefix = major << 5
-        switch argument {
-        case 0..<24:
-            output.append(prefix | UInt8(argument))
-        case 24...UInt64(UInt8.max):
-            output.append(prefix | 24)
-            output.append(UInt8(argument))
-        case 256...UInt64(UInt16.max):
-            output.append(prefix | 25)
-            output.append(UInt8((argument >> 8) & 0xff))
-            output.append(UInt8(argument & 0xff))
-        case 65_536...UInt64(UInt32.max):
-            output.append(prefix | 26)
-            for shift in stride(from: 24, through: 0, by: -8) {
-                output.append(UInt8((argument >> UInt64(shift)) & 0xff))
-            }
-        default:
-            output.append(prefix | 27)
-            for shift in stride(from: 56, through: 0, by: -8) {
-                output.append(UInt8((argument >> UInt64(shift)) & 0xff))
-            }
-        }
     }
 }

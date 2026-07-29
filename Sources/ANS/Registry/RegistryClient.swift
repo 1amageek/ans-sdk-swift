@@ -6,9 +6,9 @@ public struct RegistryClient: Registry {
         self.client = client
     }
 
-    public func register(_ request: Registration.Request) async throws(any Error) -> Registration.Pending {
+    public func register(_ request: Registration.Request) async throws(ANSFailure) -> Registration.Pending {
         guard request.identityCSRPEM != nil else {
-            throw ValidationError.missingIdentityCSRPEM
+            throw .validation(.missingIdentityCSRPEM)
         }
 
         let response = try await client.post(
@@ -16,71 +16,76 @@ public struct RegistryClient: Registry {
             path: client.paths.registerPath,
             body: RegistrationRequestDTO(request)
         )
-        return try response.pending()
+        return try response.pending(requiresAgentID: false)
     }
 
-    public func registerAgent(_ request: Registration.Request) async throws(any Error) -> Registration.Pending {
+    public func registerAgent(_ request: Registration.Request) async throws(ANSFailure) -> Registration.Pending {
         let response = try await client.post(
             RegistrationPendingDTO.self,
             path: client.paths.agentsPath,
-            body: RegistrationRequestDTO(request)
+            body: AgentRegistrationRequestDTO(request)
         )
-        return try response.pending()
+        return try response.pending(requiresAgentID: true)
     }
 
-    public func listAgents(page: Page? = nil, status: Registration.Status? = nil) async throws(any Error) -> Agent.Page {
-        let queryItems = [
+    public func listAgents(
+        page: Page? = nil,
+        statuses: [Registration.Status] = [],
+        host: Host? = nil
+    ) async throws(ANSFailure) -> Agent.Page {
+        var queryItems: [(String, String?)] = [
             ("limit", page?.limit.map(String.init)),
             ("cursor", page?.cursor),
-            ("status", status?.rawValue),
+            ("agentHost", host?.rawValue),
         ]
+        queryItems.append(contentsOf: statuses.map { ("status", $0.rawValue) })
         return try await client.get(AgentListResponseDTO.self, path: client.paths.agentsPath, queryItems: queryItems).page()
     }
 
-    public func agent(id: Agent.ID) async throws(any Error) -> Agent {
+    public func agent(id: Agent.ID) async throws(ANSFailure) -> Agent {
         try await client.get(AgentDetailsDTO.self, path: client.paths.agentPath(id: id)).agent()
     }
 
-    public func agentDetails(id: Agent.ID) async throws(any Error) -> Agent {
+    public func agentDetails(id: Agent.ID) async throws(ANSFailure) -> Agent {
         try await client.get(AgentDetailsDTO.self, path: client.paths.v2AgentPath(id: id)).agent()
     }
 
-    public func challengeDetails(agentID: Agent.ID) async throws(any Error) -> [Registration.Challenge] {
+    public func challengeDetails(agentID: Agent.ID) async throws(ANSFailure) -> [Registration.Challenge] {
         try await client.get(
             ChallengeDetailsDTO.self,
             path: client.paths.challengePath(agentID: agentID)
         ).challenges.map { $0.challenge() }
     }
 
-    public func verifyACME(agentID: Agent.ID) async throws(any Error) -> Registration.Status {
+    public func verifyACME(agentID: Agent.ID) async throws(ANSFailure) -> Registration.Status {
         try await client.post(StatusDTO.self, path: client.paths.verifyACMEPath(agentID: agentID)).status
     }
 
-    public func validateRegistration(agentID: Agent.ID) async throws(any Error) -> Registration.Status {
+    public func validateRegistration(agentID: Agent.ID) async throws(ANSFailure) -> Registration.Status {
         try await client.post(StatusDTO.self, path: client.paths.validateRegistrationPath(agentID: agentID)).status
     }
 
-    public func verifyDNS(agentID: Agent.ID) async throws(any Error) -> Registration.Status {
+    public func verifyDNS(agentID: Agent.ID) async throws(ANSFailure) -> Registration.Status {
         try await client.post(StatusDTO.self, path: client.paths.verifyDNSPath(agentID: agentID)).status
     }
 
-    public func verifyDNSRecords(agentID: Agent.ID) async throws(any Error) -> Registration.Status {
+    public func verifyDNSRecords(agentID: Agent.ID) async throws(ANSFailure) -> Registration.Status {
         try await client.post(StatusDTO.self, path: client.paths.verifyDNSRecordsPath(agentID: agentID)).status
     }
 
-    public func search(_ search: Search) async throws(any Error) -> Search.Result {
+    public func search(_ search: Search) async throws(ANSFailure) -> Search.Result {
         let queryItems = search.queryItems()
         let response = try await client.get(SearchResponseDTO.self, path: client.paths.searchPath, queryItems: queryItems)
         return try response.result()
     }
 
-    public func resolve(host: Host, version: VersionRequirement) async throws(any Error) -> Resolution? {
+    public func resolve(host: Host, version: VersionRequirement) async throws(ANSFailure) -> Resolution? {
         let body = ResolutionRequestDTO(agentHost: host.rawValue, version: version.rawValue)
         let response = try await client.post(ResolutionResponseDTO.self, path: client.paths.resolutionPath, body: body)
         return try response.resolution()
     }
 
-    public func certificates(agentID: Agent.ID, kind: Certificate.Kind) async throws(any Error) -> [Certificate] {
+    public func certificates(agentID: Agent.ID, kind: Certificate.Kind) async throws(ANSFailure) -> [Certificate] {
         let response = try await client.get(
             [CertificateDTO].self,
             path: client.paths.certificatesPath(agentID: agentID, kind: kind)
@@ -88,7 +93,7 @@ public struct RegistryClient: Registry {
         return response.map { $0.certificate() }
     }
 
-    public func agentCertificates(agentID: Agent.ID, kind: Certificate.Kind) async throws(any Error) -> [Certificate] {
+    public func agentCertificates(agentID: Agent.ID, kind: Certificate.Kind) async throws(ANSFailure) -> [Certificate] {
         let response = try await client.get(
             [CertificateDTO].self,
             path: client.paths.agentCertificatesPath(agentID: agentID, kind: kind)
@@ -96,7 +101,7 @@ public struct RegistryClient: Registry {
         return response.map { $0.certificate() }
     }
 
-    public func submitCSR(agentID: Agent.ID, kind: Certificate.Kind, pem: String) async throws(any Error) -> CSRSubmission {
+    public func submitCSR(agentID: Agent.ID, kind: Certificate.Kind, pem: String) async throws(ANSFailure) -> CSRSubmission {
         let response = try await client.post(
             CSRSubmissionDTO.self,
             path: client.paths.certificatesPath(agentID: agentID, kind: kind),
@@ -105,7 +110,7 @@ public struct RegistryClient: Registry {
         return response.submission()
     }
 
-    public func submitAgentCSR(agentID: Agent.ID, kind: Certificate.Kind, pem: String) async throws(any Error) -> CSRSubmission {
+    public func submitAgentCSR(agentID: Agent.ID, kind: Certificate.Kind, pem: String) async throws(ANSFailure) -> CSRSubmission {
         let response = try await client.post(
             CSRSubmissionDTO.self,
             path: client.paths.agentCertificatesPath(agentID: agentID, kind: kind),
@@ -114,18 +119,18 @@ public struct RegistryClient: Registry {
         return response.submission()
     }
 
-    public func csrStatus(agentID: Agent.ID, csrID: String) async throws(any Error) -> CSR {
+    public func csrStatus(agentID: Agent.ID, csrID: String) async throws(ANSFailure) -> CSR {
         try await client.get(CSRStatusDTO.self, path: client.paths.csrStatusPath(agentID: agentID, csrID: csrID)).csr()
     }
 
-    public func agentCSRStatus(agentID: Agent.ID, csrID: String) async throws(any Error) -> CSR {
+    public func agentCSRStatus(agentID: Agent.ID, csrID: String) async throws(ANSFailure) -> CSR {
         try await client.get(CSRStatusDTO.self, path: client.paths.agentCSRStatusPath(agentID: agentID, csrID: csrID)).csr()
     }
 
     public func submitServerCertificateRenewal(
         agentID: Agent.ID,
         request: Renewal.Request
-    ) async throws(any Error) -> Renewal.Submission {
+    ) async throws(ANSFailure) -> Renewal.Submission {
         try await client.post(
             Renewal.Submission.self,
             path: client.paths.serverCertificateRenewalPath(agentID: agentID),
@@ -133,19 +138,19 @@ public struct RegistryClient: Registry {
         )
     }
 
-    public func serverCertificateRenewalStatus(agentID: Agent.ID) async throws(any Error) -> Renewal.Status {
+    public func serverCertificateRenewalStatus(agentID: Agent.ID) async throws(ANSFailure) -> Renewal.Status {
         try await client.get(Renewal.Status.self, path: client.paths.serverCertificateRenewalPath(agentID: agentID))
     }
 
-    public func cancelServerCertificateRenewal(agentID: Agent.ID) async throws(any Error) {
+    public func cancelServerCertificateRenewal(agentID: Agent.ID) async throws(ANSFailure) {
         try await client.delete(path: client.paths.serverCertificateRenewalPath(agentID: agentID))
     }
 
-    public func verifyRenewalACME(agentID: Agent.ID) async throws(any Error) -> Renewal.Verification {
+    public func verifyRenewalACME(agentID: Agent.ID) async throws(ANSFailure) -> Renewal.Verification {
         try await client.post(Renewal.Verification.self, path: client.paths.verifyRenewalACMEPath(agentID: agentID))
     }
 
-    public func events(page: Page? = nil, providerID: String? = nil, lastLogID: String? = nil) async throws(any Error) -> EventPage {
+    public func events(page: Page? = nil, providerID: String? = nil, lastLogID: String? = nil) async throws(ANSFailure) -> EventPage {
         var queryItems: [(String, String?)] = []
         queryItems.append(("limit", page?.limit.map(String.init)))
         queryItems.append(("providerId", providerID))
@@ -154,7 +159,7 @@ public struct RegistryClient: Registry {
         return try response.page()
     }
 
-    public func revoke(agentID: Agent.ID, request: RevocationRequest) async throws(any Error) -> RevocationResponse {
+    public func revoke(agentID: Agent.ID, request: RevocationRequest) async throws(ANSFailure) -> RevocationResponse {
         let response = try await client.post(
             RevocationResponseDTO.self,
             path: client.paths.revokePath(agentID: agentID),
@@ -163,7 +168,7 @@ public struct RegistryClient: Registry {
         return try response.response()
     }
 
-    public func revokeAgent(agentID: Agent.ID, request: RevocationRequest) async throws(any Error) -> RevocationResponse {
+    public func revokeAgent(agentID: Agent.ID, request: RevocationRequest) async throws(ANSFailure) -> RevocationResponse {
         let response = try await client.post(
             RevocationResponseDTO.self,
             path: client.paths.v2RevokePath(agentID: agentID),
@@ -172,7 +177,7 @@ public struct RegistryClient: Registry {
         return try response.response()
     }
 
-    public func registerIdentity(value: String) async throws(any Error) -> Identity.ChallengeRound {
+    public func registerIdentity(value: String) async throws(ANSFailure) -> Identity.ChallengeRound {
         try await client.post(
             Identity.ChallengeRound.self,
             path: client.paths.identitiesPath,
@@ -180,7 +185,7 @@ public struct RegistryClient: Registry {
         )
     }
 
-    public func listIdentities(page: Page? = nil) async throws(any Error) -> Identity.Page {
+    public func listIdentities(page: Page? = nil) async throws(ANSFailure) -> Identity.Page {
         let queryItems = [
             ("limit", page?.limit.map(String.init)),
             ("cursor", page?.cursor),
@@ -188,11 +193,11 @@ public struct RegistryClient: Registry {
         return try await client.get(Identity.Page.self, path: client.paths.identitiesPath, queryItems: queryItems)
     }
 
-    public func identity(id: Identity.ID) async throws(any Error) -> Identity.Details {
+    public func identity(id: Identity.ID) async throws(ANSFailure) -> Identity.Details {
         try await client.get(Identity.Details.self, path: client.paths.identityPath(id: id))
     }
 
-    public func rotateIdentity(id: Identity.ID, value: String) async throws(any Error) -> Identity.ChallengeRound {
+    public func rotateIdentity(id: Identity.ID, value: String) async throws(ANSFailure) -> Identity.ChallengeRound {
         try await client.put(
             Identity.ChallengeRound.self,
             path: client.paths.identityPath(id: id),
@@ -200,7 +205,7 @@ public struct RegistryClient: Registry {
         )
     }
 
-    public func verifyIdentityControl(id: Identity.ID, signedProofs: [String]) async throws(any Error) -> Identity.Details {
+    public func verifyIdentityControl(id: Identity.ID, signedProofs: [String]) async throws(ANSFailure) -> Identity.Details {
         try await client.post(
             Identity.Details.self,
             path: client.paths.verifyIdentityControlPath(id: id),
@@ -208,11 +213,11 @@ public struct RegistryClient: Registry {
         )
     }
 
-    public func revokeIdentity(id: Identity.ID) async throws(any Error) -> Identity.Details {
+    public func revokeIdentity(id: Identity.ID) async throws(ANSFailure) -> Identity.Details {
         try await client.post(Identity.Details.self, path: client.paths.revokeIdentityPath(id: id))
     }
 
-    public func linkIdentity(id: Identity.ID, agentIDs: [Agent.ID]) async throws(any Error) -> Identity.LinkResult {
+    public func linkIdentity(id: Identity.ID, agentIDs: [Agent.ID]) async throws(ANSFailure) -> Identity.LinkResult {
         try await client.post(
             Identity.LinkResult.self,
             path: client.paths.identityLinksPath(id: id),
@@ -220,7 +225,7 @@ public struct RegistryClient: Registry {
         )
     }
 
-    public func unlinkIdentity(id: Identity.ID, agentID: Agent.ID) async throws(any Error) {
+    public func unlinkIdentity(id: Identity.ID, agentID: Agent.ID) async throws(ANSFailure) {
         try await client.delete(path: client.paths.identityLinkPath(id: id, agentID: agentID))
     }
 }
@@ -267,9 +272,34 @@ private struct RegistrationRequestDTO: Encodable {
     }
 }
 
+private struct AgentRegistrationRequestDTO: Encodable {
+    let agentDisplayName: String
+    let agentHost: String
+    let agentDescription: String?
+    let identityCsrPEM: String?
+    let serverCertificatePEM: String?
+    let serverCertificateChainPEM: String?
+    let serverCsrPEM: String?
+    let version: String
+    let endpoints: [EndpointDTO]
+
+    init(_ request: Registration.Request) {
+        self.agentDisplayName = request.displayName
+        self.agentHost = request.host.rawValue
+        self.agentDescription = request.description
+        self.identityCsrPEM = request.identityCSRPEM
+        self.serverCertificatePEM = request.serverCertificatePEM
+        self.serverCertificateChainPEM = request.serverCertificateChainPEM
+        self.serverCsrPEM = request.serverCSRPEM
+        self.version = request.version.rawValue
+        self.endpoints = request.endpoints.map(EndpointDTO.init)
+    }
+}
+
 private struct EndpointDTO: Codable {
     let agentUrl: String
     let metaDataUrl: String?
+    let metaDataHash: String?
     let documentationUrl: String?
     let `protocol`: String
     let transports: [String]
@@ -278,22 +308,25 @@ private struct EndpointDTO: Codable {
     init(_ endpoint: Endpoint) {
         self.agentUrl = endpoint.url.rawValue
         self.metaDataUrl = endpoint.metadataURL?.rawValue
+        self.metaDataHash = endpoint.metadataHash?.rawValue
         self.documentationUrl = endpoint.documentationURL?.rawValue
         self.protocol = endpoint.protocolKind.rawValue
         self.transports = endpoint.transports.map(\.rawValue)
         self.functions = endpoint.functions.map(FunctionDTO.init)
     }
 
-    func endpoint() throws(any Error) -> Endpoint {
-        try Endpoint(
-            url: URI(rawValue: agentUrl),
-            protocolKind: Endpoint.ProtocolKind(rawValue: `protocol`),
-            transports: transports.map(Endpoint.TransportKind.init(rawValue:)),
-            metadataURL: metaDataUrl.map { try URI(rawValue: $0) },
-            metadataHash: nil,
-            documentationURL: documentationUrl.map { try URI(rawValue: $0) },
-            functions: functions.map { $0.function() }
-        )
+    func endpoint() throws(ANSFailure) -> Endpoint {
+        try withANSFailure {
+            try Endpoint(
+                url: URI(rawValue: agentUrl),
+                protocolKind: Endpoint.ProtocolKind(rawValue: `protocol`),
+                transports: transports.map(Endpoint.TransportKind.init(rawValue:)),
+                metadataURL: metaDataUrl.map { try URI(rawValue: $0) },
+                metadataHash: try metaDataHash.map(Fingerprint.init(rawValue:)),
+                documentationURL: documentationUrl.map { try URI(rawValue: $0) },
+                functions: functions.map { $0.function() }
+            )
+        }
     }
 }
 
@@ -323,26 +356,31 @@ private struct RegistrationPendingDTO: Decodable {
     let links: [LinkDTO]?
     let nextSteps: [NextStepDTO]?
 
-    func pending() throws(any Error) -> Registration.Pending {
-        let name = try Name(rawValue: ansName)
-        let agent = Agent(
-            id: Agent.ID(rawValue: agentId ?? ansName),
-            name: name,
-            host: name.host,
-            displayName: name.host.rawValue,
-            version: name.version,
-            status: status.map(Registration.Status.init(rawValue:)) ?? .pendingValidation,
-            endpoints: []
-        )
-        return Registration.Pending(
-            agent: agent,
-            status: status.map(Registration.Status.init(rawValue:)),
-            expiresAt: expiresAt,
-            challenges: (challenges ?? []).map { $0.challenge() },
-            dnsRecords: (dnsRecords ?? []).map { $0.record() },
-            links: (links ?? []).map { $0.link() },
-            steps: (nextSteps ?? []).map { $0.step() }
-        )
+    func pending(requiresAgentID: Bool) throws(ANSFailure) -> Registration.Pending {
+        try withANSFailure {
+            let name = try Name(rawValue: ansName)
+            if requiresAgentID, agentId == nil {
+                throw ValidationError.missingAgentID
+            }
+            let agent = Agent(
+                id: Agent.ID(rawValue: agentId ?? ansName),
+                name: name,
+                host: name.host,
+                displayName: name.host.rawValue,
+                version: name.version,
+                status: status.map(Registration.Status.init(rawValue:)) ?? .pendingValidation,
+                endpoints: []
+            )
+            return Registration.Pending(
+                agent: agent,
+                status: status.map(Registration.Status.init(rawValue:)),
+                expiresAt: expiresAt,
+                challenges: (challenges ?? []).map { $0.challenge() },
+                dnsRecords: (dnsRecords ?? []).map { $0.record() },
+                links: (links ?? []).map { $0.link() },
+                steps: (nextSteps ?? []).map { $0.step() }
+            )
+        }
     }
 }
 
@@ -447,30 +485,32 @@ private struct AgentDetailsDTO: Decodable {
     let links: [LinkDTO]?
     let identities: [Identity.LinkedIdentity]?
 
-    func agent() throws(any Error) -> Agent {
-        let host = try Host(rawValue: agentHost)
-        let versionValue: Version?
-        if let version {
-            versionValue = try Version(version)
-        } else {
-            versionValue = nil
+    func agent() throws(ANSFailure) -> Agent {
+        try withANSFailure {
+            let host = try Host(rawValue: agentHost)
+            let versionValue: Version?
+            if let version {
+                versionValue = try Version(version)
+            } else {
+                versionValue = nil
+            }
+            let name = try ansName.map { try Name(rawValue: $0) }
+            return Agent(
+                id: Agent.ID(rawValue: agentId),
+                name: name,
+                host: host,
+                displayName: agentDisplayName,
+                description: agentDescription,
+                version: versionValue,
+                status: agentStatus?.status ?? status?.status ?? .active,
+                endpoints: try endpoints.map { try $0.endpoint() },
+                ttl: ttl,
+                registrationTimestamp: registrationTimestamp,
+                lastRenewalTimestamp: lastRenewalTimestamp,
+                links: (links ?? []).map { $0.link() },
+                identities: identities ?? []
+            )
         }
-        let name = try ansName.map { try Name(rawValue: $0) }
-        return Agent(
-            id: Agent.ID(rawValue: agentId),
-            name: name,
-            host: host,
-            displayName: agentDisplayName,
-            description: agentDescription,
-            version: versionValue,
-            status: agentStatus?.status ?? status?.status ?? .active,
-            endpoints: try endpoints.map { try $0.endpoint() },
-            ttl: ttl,
-            registrationTimestamp: registrationTimestamp,
-            lastRenewalTimestamp: lastRenewalTimestamp,
-            links: (links ?? []).map { $0.link() },
-            identities: identities ?? []
-        )
     }
 }
 
@@ -481,14 +521,16 @@ private struct AgentListResponseDTO: Decodable {
     let nextCursor: String?
     let hasMore: Bool
 
-    func page() throws(any Error) -> Agent.Page {
-        try Agent.Page(
-            items: items.map { try $0.agent() },
-            returnedCount: returnedCount,
-            limit: limit,
-            nextCursor: nextCursor,
-            hasMore: hasMore
-        )
+    func page() throws(ANSFailure) -> Agent.Page {
+        try withANSFailure {
+            try Agent.Page(
+                items: items.map { try $0.agent() },
+                returnedCount: returnedCount,
+                limit: limit,
+                nextCursor: nextCursor,
+                hasMore: hasMore
+            )
+        }
     }
 }
 
@@ -498,13 +540,15 @@ private struct SearchResponseDTO: Decodable {
     let returnedCount: Int?
     let hasMore: Bool?
 
-    func result() throws(any Error) -> Search.Result {
-        try Search.Result(
-            agents: agents.map { try $0.agent() },
-            totalCount: totalCount,
-            returnedCount: returnedCount,
-            hasMore: hasMore ?? false
-        )
+    func result() throws(ANSFailure) -> Search.Result {
+        try withANSFailure {
+            try Search.Result(
+                agents: agents.map { try $0.agent() },
+                totalCount: totalCount,
+                returnedCount: returnedCount,
+                hasMore: hasMore ?? false
+            )
+        }
     }
 }
 
@@ -516,19 +560,21 @@ private struct SearchAgentDTO: Decodable {
     let version: String?
     let endpoints: [EndpointDTO]
 
-    func agent() throws(any Error) -> Agent {
-        let host = try Host(rawValue: agentHost)
-        let parsedName = try ansName.map { try Name(rawValue: $0) }
-        return Agent(
-            id: Agent.ID(rawValue: ansName ?? agentHost),
-            name: parsedName,
-            host: host,
-            displayName: agentDisplayName,
-            description: agentDescription,
-            version: try version.map { try Version($0) },
-            status: .active,
-            endpoints: try endpoints.map { try $0.endpoint() }
-        )
+    func agent() throws(ANSFailure) -> Agent {
+        try withANSFailure {
+            let host = try Host(rawValue: agentHost)
+            let parsedName = try ansName.map { try Name(rawValue: $0) }
+            return Agent(
+                id: Agent.ID(rawValue: ansName ?? agentHost),
+                name: parsedName,
+                host: host,
+                displayName: agentDisplayName,
+                description: agentDescription,
+                version: try version.map { try Version($0) },
+                status: .active,
+                endpoints: try endpoints.map { try $0.endpoint() }
+            )
+        }
     }
 }
 
@@ -541,11 +587,13 @@ private struct ResolutionResponseDTO: Decodable {
     let agent: AgentDetailsDTO?
     let endpoint: EndpointDTO?
 
-    func resolution() throws(any Error) -> Resolution? {
-        guard let agent else {
-            return nil
+    func resolution() throws(ANSFailure) -> Resolution? {
+        try withANSFailure {
+            guard let agent else {
+                return nil
+            }
+            return try Resolution(agent: agent.agent(), endpoint: endpoint?.endpoint())
         }
-        return try Resolution(agent: agent.agent(), endpoint: endpoint?.endpoint())
     }
 }
 
@@ -612,8 +660,10 @@ private struct EventPageDTO: Decodable {
     let items: [EventDTO]
     let lastLogId: String?
 
-    func page() throws(any Error) -> EventPage {
-        try EventPage(items: items.map { try $0.event() }, lastLogID: lastLogId)
+    func page() throws(ANSFailure) -> EventPage {
+        try withANSFailure {
+            try EventPage(items: items.map { try $0.event() }, lastLogID: lastLogId)
+        }
     }
 }
 
@@ -629,19 +679,21 @@ private struct EventDTO: Decodable {
     let providerId: String?
     let endpoints: [EndpointDTO]?
 
-    func event() throws(any Error) -> Event {
-        Event(
-            id: logId,
-            type: WireValue(eventType),
-            createdAt: createdAt,
-            expiresAt: expiresAt,
-            agentID: agentId.map(Agent.ID.init(rawValue:)),
-            name: try ansName.map { try Name(rawValue: $0) },
-            host: try agentHost.map { try Host(rawValue: $0) },
-            version: try version.map { try Version($0) },
-            providerID: providerId,
-            endpoints: try (endpoints ?? []).map { try $0.endpoint() }
-        )
+    func event() throws(ANSFailure) -> Event {
+        try withANSFailure {
+            Event(
+                id: logId,
+                type: WireValue(eventType),
+                createdAt: createdAt,
+                expiresAt: expiresAt,
+                agentID: agentId.map(Agent.ID.init(rawValue:)),
+                name: try ansName.map { try Name(rawValue: $0) },
+                host: try agentHost.map { try Host(rawValue: $0) },
+                version: try version.map { try Version($0) },
+                providerID: providerId,
+                endpoints: try (endpoints ?? []).map { try $0.endpoint() }
+            )
+        }
     }
 }
 
@@ -665,17 +717,19 @@ private struct RevocationResponseDTO: Decodable {
     let links: [LinkDTO]?
     let message: String?
 
-    func response() throws(any Error) -> RevocationResponse {
-        RevocationResponse(
-            agentID: Agent.ID(rawValue: agentId ?? ""),
-            name: try ansName.map { try Name(rawValue: $0) },
-            status: status.map(Registration.Status.init(rawValue:)) ?? .revoked,
-            revokedAt: revokedAt,
-            reason: reason.map(RevocationReason.init(rawValue:)),
-            dnsRecordsToRemove: (dnsRecordsToRemove ?? []).map { $0.record() },
-            links: (links ?? []).map { $0.link() },
-            message: message
-        )
+    func response() throws(ANSFailure) -> RevocationResponse {
+        try withANSFailure {
+            RevocationResponse(
+                agentID: Agent.ID(rawValue: agentId ?? ""),
+                name: try ansName.map { try Name(rawValue: $0) },
+                status: status.map(Registration.Status.init(rawValue:)) ?? .revoked,
+                revokedAt: revokedAt,
+                reason: reason.map(RevocationReason.init(rawValue:)),
+                dnsRecordsToRemove: (dnsRecordsToRemove ?? []).map { $0.record() },
+                links: (links ?? []).map { $0.link() },
+                message: message
+            )
+        }
     }
 }
 

@@ -5,7 +5,7 @@ import ANS
 struct DANETests {
     @Test(.timeLimit(.minutes(1)))
     func verifiesFullCertificateSHA256Record() throws {
-        let der: [UInt8] = [1, 2, 3, 4, 5]
+        let der: Bytes = [1, 2, 3, 4, 5]
         let fingerprint = try Fingerprint.sha256(bytes: der)
         let certificate = CertificateIdentity(
             commonName: "agent.example.com",

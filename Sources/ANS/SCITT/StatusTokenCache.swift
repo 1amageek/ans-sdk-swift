@@ -3,23 +3,34 @@ import Synchronization
 
 public final class SCITTStatusTokenCache: Sendable {
     public struct Configuration: Sendable, Hashable {
-        public static let defaults = Configuration(maxEntries: 1000)
+        public static let defaults = Configuration(uncheckedMaxEntries: 1000)
 
         public let maxEntries: Int
 
-        public init(maxEntries: Int = 1000) {
-            self.maxEntries = max(0, maxEntries)
+        public init(maxEntries: Int = 1000) throws(ConfigurationError) {
+            guard maxEntries >= 0 else {
+                throw .negativeMaxEntries
+            }
+            self.maxEntries = maxEntries
+        }
+
+        private init(uncheckedMaxEntries maxEntries: Int) {
+            self.maxEntries = maxEntries
         }
     }
 
+    public enum ConfigurationError: Error, Sendable, Equatable {
+        case negativeMaxEntries
+    }
+
     private struct Entry: Sendable {
+        let agentID: Agent.ID
         let token: VerifiedStatusToken
         let expiresAt: Int64
     }
 
     private struct State: Sendable {
-        var entries: [Agent.ID: Entry] = [:]
-        var insertionOrder: [Agent.ID] = []
+        var entries: [Entry] = []
     }
 
     private let configuration: Configuration
@@ -41,9 +52,10 @@ public final class SCITTStatusTokenCache: Sendable {
     public func token(for agentID: Agent.ID) -> VerifiedStatusToken? {
         let now = currentUnixTime()
         return state.withLock { state in
-            guard let entry = state.entries[agentID] else {
+            guard let index = state.entries.firstIndex(where: { $0.agentID == agentID }) else {
                 return nil
             }
+            let entry = state.entries[index]
             guard now < entry.expiresAt else {
                 remove(agentID, from: &state)
                 return nil
@@ -53,16 +65,20 @@ public final class SCITTStatusTokenCache: Sendable {
     }
 
     @discardableResult
-    public func insert(_ token: VerifiedStatusToken, for agentID: Agent.ID) -> Bool {
-        guard let expiresAt = token.payload.expiresAt else {
+    public func insert(_ token: VerifiedStatusToken) -> Bool {
+        let agentID = token.payload.agentID
+        let expiresAt = token.payload.expiresAt
+        guard currentUnixTime() < expiresAt else {
             return false
         }
 
         state.withLock { state in
-            if state.entries[agentID] == nil {
-                state.insertionOrder.append(agentID)
+            let entry = Entry(agentID: agentID, token: token, expiresAt: expiresAt)
+            if let index = state.entries.firstIndex(where: { $0.agentID == agentID }) {
+                state.entries[index] = entry
+            } else {
+                state.entries.append(entry)
             }
-            state.entries[agentID] = Entry(token: token, expiresAt: expiresAt)
             evictOverflow(from: &state)
         }
         return true
@@ -77,7 +93,6 @@ public final class SCITTStatusTokenCache: Sendable {
     public func removeAll() {
         state.withLock { state in
             state.entries.removeAll()
-            state.insertionOrder.removeAll()
         }
     }
 
@@ -88,17 +103,15 @@ public final class SCITTStatusTokenCache: Sendable {
 
         let overflow = state.entries.count - configuration.maxEntries
         for _ in 0..<overflow {
-            guard !state.insertionOrder.isEmpty else {
+            guard !state.entries.isEmpty else {
                 return
             }
-            let oldest = state.insertionOrder.removeFirst()
-            state.entries.removeValue(forKey: oldest)
+            state.entries.removeFirst()
         }
     }
 
     private func remove(_ agentID: Agent.ID, from state: inout State) {
-        state.entries.removeValue(forKey: agentID)
-        state.insertionOrder.removeAll { $0 == agentID }
+        state.entries.removeAll { $0.agentID == agentID }
     }
 }
 #endif

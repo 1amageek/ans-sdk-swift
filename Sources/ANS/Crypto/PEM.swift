@@ -1,5 +1,5 @@
 enum PEM {
-    static func encode(type: String, der: [UInt8]) -> String {
+    static func encode<Source: Collection>(type: String, der: Source) -> String where Source.Element == UInt8 {
         let encoded = Base64.encode(der)
         var lines: [String] = []
         var index = encoded.startIndex

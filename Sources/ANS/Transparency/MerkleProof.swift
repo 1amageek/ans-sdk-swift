@@ -8,9 +8,9 @@ public struct MerkleProof: Sendable, Hashable {
 
     public struct Step: Sendable, Hashable {
         public let direction: Direction
-        public let hash: [UInt8]
+        public let hash: Bytes
 
-        public init(direction: Direction, hash: [UInt8]) {
+        public init(direction: Direction, hash: Bytes) {
             self.direction = direction
             self.hash = hash
         }
@@ -18,17 +18,17 @@ public struct MerkleProof: Sendable, Hashable {
 
     public let leafIndex: UInt64
     public let treeSize: UInt64
-    public let rootHash: [UInt8]
+    public let rootHash: Bytes
     public let steps: [Step]
 
-    public init(leafIndex: UInt64, treeSize: UInt64, rootHash: [UInt8], steps: [Step]) {
+    public init(leafIndex: UInt64, treeSize: UInt64, rootHash: Bytes, steps: [Step]) {
         self.leafIndex = leafIndex
         self.treeSize = treeSize
         self.rootHash = rootHash
         self.steps = steps
     }
 
-    public func verify(leafBytes: [UInt8]) -> Bool {
+    public func verify(leafBytes: Bytes) -> Bool {
         var current = Self.leafHash(leafBytes)
         for step in steps {
             switch step.direction {
@@ -41,42 +41,19 @@ public struct MerkleProof: Sendable, Hashable {
         return current == rootHash
     }
 
-    public static func leafHash(_ bytes: [UInt8]) -> [UInt8] {
+    public static func leafHash(_ bytes: Bytes) -> Bytes {
         var hasher = SHA256()
         update(&hasher, prefix: 0x00)
         update(&hasher, bytes: bytes)
-        return Array(hasher.finalize())
+        return Bytes(Array(hasher.finalize()))
     }
 
-    static func leafHash(_ bytes: ByteSlice) -> [UInt8] {
-        var hasher = SHA256()
-        update(&hasher, prefix: 0x00)
-        update(&hasher, bytes: bytes)
-        return Array(hasher.finalize())
-    }
-
-    public static func nodeHash(left: [UInt8], right: [UInt8]) -> [UInt8] {
+    public static func nodeHash(left: Bytes, right: Bytes) -> Bytes {
         var hasher = SHA256()
         update(&hasher, prefix: 0x01)
         update(&hasher, bytes: left)
         update(&hasher, bytes: right)
-        return Array(hasher.finalize())
-    }
-
-    static func nodeHash(left: ByteSlice, right: [UInt8]) -> [UInt8] {
-        var hasher = SHA256()
-        update(&hasher, prefix: 0x01)
-        update(&hasher, bytes: left)
-        update(&hasher, bytes: right)
-        return Array(hasher.finalize())
-    }
-
-    static func nodeHash(left: [UInt8], right: ByteSlice) -> [UInt8] {
-        var hasher = SHA256()
-        update(&hasher, prefix: 0x01)
-        update(&hasher, bytes: left)
-        update(&hasher, bytes: right)
-        return Array(hasher.finalize())
+        return Bytes(Array(hasher.finalize()))
     }
 
     private static func update(_ hasher: inout SHA256, prefix: UInt8) {
@@ -87,13 +64,7 @@ public struct MerkleProof: Sendable, Hashable {
         }
     }
 
-    private static func update(_ hasher: inout SHA256, bytes: ByteSlice) {
-        bytes.withUnsafeBuffer { buffer in
-            hasher.update(bufferPointer: buffer)
-        }
-    }
-
-    private static func update(_ hasher: inout SHA256, bytes: [UInt8]) {
+    private static func update(_ hasher: inout SHA256, bytes: Bytes) {
         bytes.withUnsafeBytes { buffer in
             hasher.update(bufferPointer: buffer)
         }

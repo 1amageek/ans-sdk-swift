@@ -3,13 +3,25 @@ import Synchronization
 
 public final class SCITTRefreshableKeyStore: SCITTKeyLookup, Sendable {
     public struct Configuration: Sendable, Hashable {
-        public static let defaults = Configuration(onDemandCooldown: .seconds(300))
+        public static let defaults = Configuration(uncheckedOnDemandCooldown: .seconds(300))
 
         public let onDemandCooldown: Duration
 
-        public init(onDemandCooldown: Duration = .seconds(300)) {
-            self.onDemandCooldown = onDemandCooldown < .zero ? .zero : onDemandCooldown
+        public init(onDemandCooldown: Duration = .seconds(300)) throws(ConfigurationError) {
+            guard onDemandCooldown >= .zero else {
+                throw .negativeOnDemandCooldown
+            }
+            self.onDemandCooldown = onDemandCooldown
         }
+
+        private init(uncheckedOnDemandCooldown onDemandCooldown: Duration) {
+            self.onDemandCooldown = onDemandCooldown
+        }
+    }
+
+    public enum ConfigurationError: Error, Sendable, Equatable {
+        case negativeOnDemandCooldown
+        case nonPositiveBackgroundInterval
     }
 
     private struct State: Sendable {
@@ -21,6 +33,7 @@ public final class SCITTRefreshableKeyStore: SCITTKeyLookup, Sendable {
     private let configuration: Configuration
     private let currentUnixTime: @Sendable () -> Int64
     private let state: Mutex<State>
+    private let refreshCoordinator = RefreshCoordinator()
 
     public var count: Int {
         state.withLock { $0.store.count }
@@ -52,7 +65,7 @@ public final class SCITTRefreshableKeyStore: SCITTKeyLookup, Sendable {
         self.state = Mutex(State(store: initial, lastRefreshedAt: nil))
     }
 
-    public func key(for keyID: [UInt8]) throws(SCITTError) -> TrustedSCITTKey {
+    public func key(for keyID: Bytes) throws(SCITTError) -> TrustedSCITTKey {
         let result = state.withLock { state in
             do {
                 return Result<TrustedSCITTKey, SCITTError>.success(try state.store.key(for: keyID))
@@ -70,27 +83,71 @@ public final class SCITTRefreshableKeyStore: SCITTKeyLookup, Sendable {
     }
 
     @discardableResult
-    public func refreshIfCooldownElapsed() async throws(any Error) -> Bool {
+    public func refreshIfCooldownElapsed() async throws(ANSFailure) -> Bool {
         guard artifacts != nil else {
             return false
         }
 
-        let shouldRefresh = state.withLock { state in
-            guard let lastRefreshedAt = state.lastRefreshedAt else {
-                return true
+        return try await refreshCoordinator.perform(
+            if: { [self] in
+                let now = currentUnixTime()
+                return state.withLock { state in
+                    guard let lastRefreshedAt = state.lastRefreshedAt else {
+                        return true
+                    }
+                    let nextRefresh = SCITTClock.adding(
+                        lastRefreshedAt,
+                        SCITTClock.seconds(from: configuration.onDemandCooldown)
+                    )
+                    return now >= nextRefresh
+                }
+            },
+            operation: { [self] () async throws(ANSFailure) in
+                try await performRefresh()
             }
-            let elapsed = currentUnixTime() - lastRefreshedAt
-            return elapsed >= SCITTClock.seconds(from: configuration.onDemandCooldown)
-        }
-        guard shouldRefresh else {
-            return false
-        }
-
-        try await refreshNow()
-        return true
+        )
     }
 
-    public func refreshNow() async throws(any Error) {
+    public func refreshNow() async throws(ANSFailure) {
+        guard artifacts != nil else {
+            return
+        }
+        _ = try await refreshCoordinator.perform(
+            if: { true },
+            operation: { [self] () async throws(ANSFailure) in
+                try await performRefresh()
+            }
+        )
+    }
+
+    public func startBackgroundRefresh(
+        interval: Duration = .seconds(86_400),
+        onError: @escaping @Sendable (ANSFailure) -> Void
+    ) throws(ConfigurationError) -> SCITTRefreshHandle {
+        guard interval > .zero else {
+            throw .nonPositiveBackgroundInterval
+        }
+        let task = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: interval)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else {
+                    return
+                }
+                do {
+                    try await self.refreshNow()
+                } catch {
+                    onError(ANSFailure(capturing: error))
+                }
+            }
+        }
+        return SCITTRefreshHandle(task: task)
+    }
+
+    private func performRefresh() async throws(ANSFailure) {
         guard let artifacts else {
             return
         }
@@ -101,27 +158,6 @@ public final class SCITTRefreshableKeyStore: SCITTKeyLookup, Sendable {
             state.store = merged
             state.lastRefreshedAt = now
         }
-    }
-
-    public func startBackgroundRefresh(interval: Duration = .seconds(86_400)) -> SCITTRefreshHandle {
-        let task = Task { [weak self] in
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: interval)
-                } catch {
-                    return
-                }
-                guard !Task.isCancelled else {
-                    return
-                }
-                do {
-                    try await self?.refreshNow()
-                } catch {
-                    continue
-                }
-            }
-        }
-        return SCITTRefreshHandle(task: task)
     }
 }
 #endif
