@@ -7,16 +7,24 @@ public struct SCITTConnectionVerifier: Sendable {
 
     private let verifier: any SCITTVerifying
     private let cache: SCITTVerificationCache?
+    private let currentUnixTime: @Sendable () -> Int64
 
-    public init(verifier: any SCITTVerifying, cache: SCITTVerificationCache? = nil) {
+    public init(
+        verifier: any SCITTVerifying,
+        cache: SCITTVerificationCache? = nil,
+        currentUnixTime: @escaping @Sendable () -> Int64 = SCITTClock.unixTime
+    ) {
         self.verifier = verifier
         self.cache = cache
+        self.currentUnixTime = currentUnixTime
     }
 
     public func verify(
         headers: SCITTHeaders,
         certificate: CertificateIdentity,
-        host: Host,
+        host: Host? = nil,
+        expectedAgentID: Agent.ID? = nil,
+        expectedName: Name? = nil,
         role: Role,
         receiptPolicy: ReceiptPolicy = .optional
     ) async throws(ANSFailure) -> Outcome {
@@ -27,13 +35,14 @@ public struct SCITTConnectionVerifier: Sendable {
             throw .scitt(.partialHeaders)
         }
 
+        // ANS-6 §11.1: Stop authenticating with an expired leaf even while the status token is fresh.
+        let now = currentUnixTime()
+        guard certificate.isValid(at: now) else {
+            throw .scitt(.invalidToken("Presented certificate is expired or not yet valid"))
+        }
+
         let tokenHash = SCITTVerificationCache.hash(headers.statusToken)
         let receiptHash = headers.hasReceipt ? SCITTVerificationCache.hash(headers.receipt) : nil
-        let context = SCITTVerificationCache.OutcomeContext(
-            certificateFingerprint: certificate.fingerprint,
-            host: host,
-            role: role
-        )
 
         let token: VerifiedStatusToken
         if let cachedToken = cache?.verifiedStatusToken(hash: tokenHash) {
@@ -44,8 +53,30 @@ public struct SCITTConnectionVerifier: Sendable {
         }
         let payload = token.payload
 
+        if let expectedAgentID, payload.agentID != expectedAgentID {
+            throw .scitt(.invalidToken("Status token agent_id does not match expected registration"))
+        }
+        if let expectedName, payload.name != expectedName {
+            throw .scitt(.ansNameMismatch(expected: expectedName, actual: payload.name))
+        }
+
+        let effectiveHost: Host
+        if let host {
+            effectiveHost = host
+        } else if role == .identity {
+            effectiveHost = payload.name.host
+        } else {
+            throw .scitt(.missingCertificateHost)
+        }
+
+        let context = SCITTVerificationCache.OutcomeContext(
+            certificateFingerprint: certificate.fingerprint,
+            host: effectiveHost,
+            role: role
+        )
+
         try withANSFailure {
-            try validate(payload: payload, certificate: certificate, host: host, role: role)
+            try validate(payload: payload, certificate: certificate, host: effectiveHost, role: role)
         }
         if receiptPolicy == .required, !headers.hasReceipt {
             throw .scitt(.partialHeaders)
@@ -59,7 +90,7 @@ public struct SCITTConnectionVerifier: Sendable {
             headers: headers,
             receiptHash: receiptHash,
             receiptPolicy: receiptPolicy,
-            payload: payload
+            token: token
         )
 
         let tier: VerificationTier = receipt.isVerified ? .fullSCITT : .statusTokenVerified
@@ -99,26 +130,28 @@ public struct SCITTConnectionVerifier: Sendable {
             throw SCITTError.fingerprintMismatch
         }
 
-        switch role {
-        case .server:
-            guard certificate.matches(host: host) else {
-                let certificateHost: Host
-                do {
-                    certificateHost = try certificate.host()
-                } catch {
-                    throw SCITTError.missingCertificateHost
-                }
-                throw SCITTError.certificateHostMismatch(expected: host, actual: certificateHost)
-            }
-        case .identity:
-            let certificateName: Name
+        // ANS-2 §3.1 & ANS-6 §5.2, §6.3: Both server and identity certificates MUST have DNS SAN coverage.
+        guard certificate.matches(host: host) else {
+            let certificateHost: Host
             do {
-                certificateName = try certificate.ansName()
+                certificateHost = try certificate.host()
             } catch {
-                throw SCITTError.missingANSName
+                throw SCITTError.missingCertificateHost
             }
-            guard certificateName == payload.name else {
-                throw SCITTError.ansNameMismatch(expected: payload.name, actual: certificateName)
+            throw SCITTError.certificateHostMismatch(expected: host, actual: certificateHost)
+        }
+
+        // ANS-2 §3.1 & ANS-6 §6.1: ANS URI SAN is optional on identity certificates,
+        // but if any ans:// URI SAN is present, every such URI MUST match the registration's full ANSName.
+        if role == .identity {
+            let uriNames: [Name]
+            do {
+                uriNames = try certificate.ansNames()
+            } catch {
+                throw SCITTError.invalidToken("Certificate contains an invalid ANS URI SAN")
+            }
+            for candidate in uriNames where candidate != payload.name {
+                throw SCITTError.ansNameMismatch(expected: payload.name, actual: candidate)
             }
         }
     }
@@ -127,8 +160,9 @@ public struct SCITTConnectionVerifier: Sendable {
         headers: SCITTHeaders,
         receiptHash: Bytes?,
         receiptPolicy: ReceiptPolicy,
-        payload: StatusTokenPayload
+        token: VerifiedStatusToken
     ) async throws(ANSFailure) -> ReceiptVerification {
+        let payload = token.payload
         guard let receiptHash else {
             if receiptPolicy == .required {
                 throw .scitt(.partialHeaders)
@@ -148,6 +182,22 @@ public struct SCITTConnectionVerifier: Sendable {
                 }
                 return ReceiptVerification(hash: receiptHash, isVerified: false)
             }
+        }
+
+        // ANS-6 §4.3 & §6.3: Receipt and status token MUST verify under the same trusted TL.
+        let sameTL: Bool
+        if let tokenOrigin = token.keyOrigin, let receiptOrigin = receipt.keyOrigin {
+            sameTL = tokenOrigin == receiptOrigin
+        } else if let tokenOrigin = token.keyOrigin, let receiptIssuer = receipt.issuer {
+            sameTL = tokenOrigin == receiptIssuer
+        } else {
+            sameTL = receipt.keyID == token.keyID
+        }
+        guard sameTL else {
+            if receiptPolicy != .optional {
+                throw .scitt(.invalidToken("SCITT receipt and status token were signed by different Transparency Logs"))
+            }
+            return ReceiptVerification(hash: receiptHash, isVerified: false)
         }
 
         guard receipt.subject.agentID == payload.agentID,

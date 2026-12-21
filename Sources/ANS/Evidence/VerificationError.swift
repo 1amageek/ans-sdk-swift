@@ -3,4 +3,5 @@ public enum VerificationError: Error, Sendable, Equatable {
     case badgeStatusRejected(Badge.Status)
     case missingServerFingerprint
     case fingerprintMismatch(expected: Fingerprint, actual: Fingerprint)
+    case dnsFailure(String)
 }

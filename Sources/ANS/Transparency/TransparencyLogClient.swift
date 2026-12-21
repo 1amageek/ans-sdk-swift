@@ -37,9 +37,17 @@ public struct TransparencyLogClient: TransparencyLog {
     }
 
     public func checkpointHistory(page: Page?) async throws(ANSFailure) -> CheckpointHistory {
+        try await checkpointHistory(query: CheckpointHistoryQuery(page: page))
+    }
+
+    public func checkpointHistory(query: CheckpointHistoryQuery) async throws(ANSFailure) -> CheckpointHistory {
         let queryItems = [
-            ("limit", page?.limit.map(String.init)),
-            ("offset", page?.offset.map(String.init)),
+            ("limit", query.page?.limit.map(String.init)),
+            ("offset", query.page?.offset.map(String.init)),
+            ("fromSize", query.fromSize.map(String.init)),
+            ("toSize", query.toSize.map(String.init)),
+            ("since", query.since),
+            ("order", query.order?.rawValue),
         ]
         return try await client.getFromTransparencyLog(
             CheckpointHistory.self,

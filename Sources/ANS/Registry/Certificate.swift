@@ -5,6 +5,7 @@ public struct Certificate: Sendable, Hashable {
     }
 
     public let pem: String
+    public let chainPEM: String?
     public let issuer: String?
     public let subject: String?
     public let serialNumber: String?
@@ -16,6 +17,7 @@ public struct Certificate: Sendable, Hashable {
 
     public init(
         pem: String,
+        chainPEM: String? = nil,
         issuer: String? = nil,
         subject: String? = nil,
         serialNumber: String? = nil,
@@ -26,6 +28,7 @@ public struct Certificate: Sendable, Hashable {
         signatureAlgorithm: String? = nil
     ) {
         self.pem = pem
+        self.chainPEM = chainPEM
         self.issuer = issuer
         self.subject = subject
         self.serialNumber = serialNumber

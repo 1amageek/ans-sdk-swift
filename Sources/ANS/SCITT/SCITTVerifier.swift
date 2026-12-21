@@ -56,6 +56,9 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
             }
             let key = try await key(for: cose.protectedHeader.keyID)
             try cose.verifySignature(with: key)
+            if let issuer = cose.protectedHeader.issuer, issuer != key.name {
+                throw SCITTError.invalidToken("SCITT receipt issuer does not match trusted key origin")
+            }
             let proof = try Self.extractProof(from: cose.unprotected, eventBytes: cose.payload)
             let eventBytes = cose.payload
             let subject = try Self.decodeReceiptSubject(eventBytes)
@@ -66,6 +69,7 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
                 eventBytes: eventBytes,
                 subject: subject,
                 keyID: cose.protectedHeader.keyID,
+                keyOrigin: key.name,
                 issuer: cose.protectedHeader.issuer,
                 issuedAt: cose.protectedHeader.issuedAt
             )
@@ -75,8 +79,15 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
     public func verifyStatusToken(_ bytes: Bytes) async throws(ANSFailure) -> VerifiedStatusToken {
         try await withANSFailure {
             let cose = try COSESign1(bytes: bytes)
+            if let contentType = cose.protectedHeader.contentType,
+               contentType != "application/ans-status-token+cbor" {
+                throw SCITTError.invalidToken("Unexpected SCITT status token content type: \(contentType)")
+            }
             let key = try await key(for: cose.protectedHeader.keyID)
             try cose.verifySignature(with: key)
+            if let issuer = cose.protectedHeader.issuer, issuer != key.name {
+                throw SCITTError.invalidToken("SCITT status token issuer does not match trusted key origin")
+            }
             let payload = try Self.decodeStatusPayload(cose.payload)
 
             let now = currentUnixTime()
@@ -90,7 +101,11 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
                 throw SCITTError.invalidStatus(payload.status)
             }
 
-            return try VerifiedStatusToken(payload: payload, keyID: cose.protectedHeader.keyID.detached())
+            return try VerifiedStatusToken(
+                payload: payload,
+                keyID: cose.protectedHeader.keyID.detached(),
+                keyOrigin: key.name
+            )
         }
     }
 
@@ -193,8 +208,8 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
         guard let expiresAt = try int(in: map, intKey: 4, textKey: "exp") else {
             throw .invalidToken("Status token missing exp")
         }
-        guard issuedAt <= expiresAt else {
-            throw .invalidToken("Status token exp precedes iat")
+        guard issuedAt < expiresAt else {
+            throw .invalidToken("Status token exp must be after iat")
         }
 
         return try StatusTokenPayload(
@@ -207,13 +222,13 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
                 in: map,
                 intKey: 6,
                 textKey: "valid_identity_certs",
-                expectedKind: .identity
+                role: .identity
             ),
             validServerCertificates: try certificateEntries(
                 in: map,
                 intKey: 7,
                 textKey: "valid_server_certs",
-                expectedKind: .server
+                role: .server
             ),
             metadataHashes: try metadataHashes(in: map, intKey: 8, textKey: "metadata_hashes")
         )
@@ -223,7 +238,7 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
         in map: [CBOR.Key: CBOR.Item],
         intKey: Int64,
         textKey: String,
-        expectedKind: SCITTCertificateEntry.Kind
+        role: SCITTConnectionVerifier.Role
     ) throws(SCITTError) -> [SCITTCertificateEntry] {
         guard let item = try field(in: map, intKey: intKey, textKey: textKey) else {
             return []
@@ -242,10 +257,18 @@ public struct SCITTVerifier: SCITTVerifying, Sendable {
             }
             let fingerprint = try fingerprint(in: certMap, intKey: 1, textKey: "fingerprint")
             guard let certType = try text(in: certMap, intKey: 2, textKey: "cert_type"),
-                  let kind = SCITTCertificateEntry.Kind(rawValue: certType) else {
+                  !certType.isEmpty else {
                 throw .invalidToken("Status token certificate entry has an invalid cert_type")
             }
-            guard kind == expectedKind else {
+            let kind = SCITTCertificateEntry.Kind(rawValue: certType)
+            let isCompatible: Bool
+            switch role {
+            case .server:
+                isCompatible = kind.isCompatibleWithServer
+            case .identity:
+                isCompatible = kind.isCompatibleWithIdentity
+            }
+            guard isCompatible else {
                 throw .invalidToken("Status token certificate entry is in the wrong certificate set")
             }
             entries.append(SCITTCertificateEntry(fingerprint: fingerprint, kind: kind))

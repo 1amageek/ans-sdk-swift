@@ -51,7 +51,7 @@ struct SCITTHeadersTests {
 
     @Test(.timeLimit(.minutes(1)))
     func rejectsInvalidReceiptBase64() {
-        #expect(throws: Base64.DecodingError.self) {
+        #expect(throws: SCITTError.self) {
             try SCITTHeaders(httpHeaders: [
                 SCITTHeaders.receiptHeaderName: "!!!",
             ])
@@ -60,9 +60,19 @@ struct SCITTHeadersTests {
 
     @Test(.timeLimit(.minutes(1)))
     func rejectsInvalidStatusTokenBase64() {
-        #expect(throws: Base64.DecodingError.self) {
+        #expect(throws: SCITTError.self) {
             try SCITTHeaders(httpHeaders: [
                 SCITTHeaders.statusTokenHeaderName: "!!!",
+            ])
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func rejectsDuplicateSecurityHeaders() {
+        #expect(throws: SCITTError.self) {
+            try SCITTHeaders(httpHeaderList: [
+                ("X-ANS-Status-Token", Base64.encode([1, 2, 3])),
+                ("x-ans-status-token", Base64.encode([4, 5, 6])),
             ])
         }
     }

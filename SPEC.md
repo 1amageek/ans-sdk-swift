@@ -62,7 +62,7 @@ verification path.
 | `Bytes` | Shared owned binary storage with bounded zero-copy slices |
 | `Version` | Numeric `major.minor.patch` version |
 | `Host` | Strict FQDN validation |
-| `Name` | `ans://v{major}.{minor}.{patch}.{host}` identifier |
+| `Name` | `ans://{host}` or `ans://v{major}.{minor}.{patch}.{host}` identifier (ANS-2) |
 | `URI` | Portable URI authority parser for endpoint and transport values |
 | `Fingerprint` | Canonical certificate fingerprint, currently `SHA256:<hex>` |
 | `WireValue` | Unknown-preserving protocol string value |
@@ -124,7 +124,7 @@ failure into a success value.
 
 | Protocol | Capability |
 | --- | --- |
-| `BadgeProviding` | Fetch current badge evidence for a host |
+| `BadgeProviding` | Fetch current badge evidence for a host (`VersionedBadgeProviding`, `MultiBadgeProviding` for multi-agent hosts) |
 | `Caching` | Cache abstraction with the same Sendable and synchronization contract on every target |
 | `Transport` | Send runtime-provided HTTP-like requests |
 | `Registry` | Registry workflow boundary |
@@ -152,16 +152,17 @@ SDKs and are intentionally excluded.
 | DNS badge discovery | yes | yes | yes | ANS-3 | `BadgeRecord`, `BadgeDiscovery`, `DNSResolving` |
 | RA badge and trusted RA URL validation | yes | yes | yes | ANS-3 | `BadgeURLValidator`, `_ra-badge` source |
 | DANE/TLSA | yes | yes | yes | ANS-3 | `TLSARecord`, `DANE`, `DANEPolicy` |
-| Certificate identity extraction | yes | yes | yes | ANS-2 | `CertificateIdentity` |
+| Certificate identity extraction | yes | yes | yes | ANS-2 / ANS-6 | `CertificateIdentity` (DER X.509 SAN, validity, KeyUsage, EKU, SPKI, RFC 9525 wildcard) |
 | Badge cache with stale retention | yes | yes | yes | verifier behavior | `Cache`, `Caching` |
-| Server/client badge verification | yes | yes | yes | ANS-2/3/5 | `BadgeVerifier`, `Verifier` |
-| SCITT headers | yes | yes | yes | TL v2 | `SCITTHeaders` |
-| SCITT COSE/CBOR receipt verification | yes | yes | yes | TL v2 | `COSESign1`, `CBOR`, `SCITTVerifier` |
-| SCITT status-token verification | yes | yes | yes | TL v2 | `StatusTokenPayload`, `VerifiedStatusToken` |
-| SCITT root-key store | yes | yes | yes | `/root-keys` | `RootKey`, `SCITTKeyStore` |
-| SCITT verification policy modes | yes | yes | yes | verifier behavior | `SCITTPolicy` |
+| Server/client badge verification | yes | yes | yes | ANS-2/3/5/6 | `BadgeVerifier`, `Verifier` (`expectedAgentID`, `expectedName`, multi-badge hosts) |
+| SCITT headers | yes | yes | yes | ANS-6 / TL v2 | `SCITTHeaders`, `Response.headerList` (duplicate-header rejection, size bounds) |
+| SCITT COSE/CBOR receipt verification | yes | yes | yes | ANS-6 / TL v2 | `COSESign1` (tag 18), `CBOR`, `SCITTVerifier`, `MerkleProof` (RFC 9162) |
+| SCITT status-token verification | yes | yes | yes | ANS-6 / TL v2 | `StatusTokenPayload`, `VerifiedStatusToken` |
+| SCITT root-key store | yes | yes | yes | ANS-6 `/root-keys` | `RootKey`, `SCITTKeyStore` (key-hash recomputation, SPKI collision detection) |
+| SCITT verification policy modes | yes | yes | yes | ANS-6 §5.2 | `SCITTPolicy`, `ReceiptPolicy` (strict forged-receipt rejection) |
 | SCITT artifact/key caches | yes | yes | yes | verifier behavior | `SCITTReceiptCache`, `SCITTStatusTokenCache`, `SCITTVerificationCache`, `SCITTRefreshableKeyStore` |
 | Agent-side outgoing SCITT headers | yes | yes | yes | verifier behavior | `SCITTHeaderSupplier`, `SCITTOutgoingHeaders` |
+| Application-layer client identity (Method B / DPoP) | spec | spec | spec | ANS-6 §7 / RFC 9449 | `DPoP.Signer`, `DPoP.Verifier`, `DPoP.VerifiedCaller`, `DPoPReplayCache`, `DPoPError` |
 | Agent HTTP client with post-response verification | yes | partial | yes | verifier behavior | `AgentClient` |
 | Transparency badge/audit/checkpoint/schema | yes | yes | yes | `/v1/agents`, `/v1/log` | `TransparencyLogClient` |
 | Transparency receipts/status/root keys | yes | yes | yes | `/receipt`, `/status-token`, `/root-keys` | `receipt`, `statusToken`, `rootKeys` |
@@ -188,18 +189,21 @@ flowchart TB
 | Operation family | Swift API |
 | --- | --- |
 | Register and validate agent | `register`, `challengeDetails`, `verifyACME`, `verifyDNS` |
-| v2 agent management | `registerAgent`, `listAgents`, `agentDetails`, `validateRegistration`, `verifyDNSRecords`, `revokeAgent` |
+| v2 agent management | `registerAgent`, `listAgents`, `agentDetails`, `validateRegistration`, `startDomainValidation`, `verifyDomainChallenge`, `verifyDNSRecords`, `revokeAgent` |
 | Discover registered agents | `agent`, `search`, `resolve` |
-| Certificates | `certificates`, `submitCSR`, `csrStatus`, `agentCertificates`, `submitAgentCSR`, `agentCSRStatus` |
+| Certificates | `certificates`, `submitCSR`, `csrStatus`, `agentCertificates`, `submitAgentCSR`, `submitIdentityCertificate`, `retireCertificate`, `agentCSRStatus` |
 | Server renewal | `submitServerCertificateRenewal`, `serverCertificateRenewalStatus`, `cancelServerCertificateRenewal`, `verifyRenewalACME` |
-| Verified Identity | `registerIdentity`, `listIdentities`, `identity`, `rotateIdentity`, `verifyIdentityControl`, `revokeIdentity`, `linkIdentity`, `unlinkIdentity` |
+| Verified Identity | `registerIdentity`, `listIdentities`, `identity`, `rotateIdentity`, `verifyIdentityControl` (signed proofs & Ethereum EIP-191/EIP-712), `revokeIdentity`, `linkIdentity`, `unlinkIdentity` |
 | Lifecycle | `events`, `revoke` |
 
 `URI.appending(path:)` preserves a base path. This is required because v2
 registry deployments use a base URI such as `https://host/v2` with paths under
 `/ans/...`.
 
-The v2 registration DTO excludes v1-only discovery profiles. Endpoint
+The v2 registration DTO carries `discoveryProfiles` (defaulting to `ANS_DNSAID`
+when omitted), optional `version`, and optional Identity BYOC fields
+(`identityCertificatePEM`, `identityCertificateChainPEM`), while v1 remains
+pinned to `ANS_TXT` and requires `version` and `identityCsrPEM`. Endpoint
 `metaDataHash` is preserved in both request and response directions.
 `listAgents` emits repeated `status` query items and the `agentHost` exact-match
 filter defined by the v2 contract.
@@ -271,12 +275,14 @@ flowchart LR
 absence must not invalidate an otherwise valid status token.
 
 Receipt handling has three explicit policies: optional enhancement, strict
-validation when presented, and required presence. `SCITTPolicy.requireSCITT`
-uses strict-present semantics because the status token is the minimum SCITT
-proof. A full-SCITT result requires the verified receipt event's `ansId` and
-`ansName` to match the verified status token. Outcome cache keys preserve the
-exact token/receipt evidence tuple, so a full receipt result cannot elevate a
-later token-only connection.
+validation when presented, and required presence. All `SCITTPolicy` modes use
+strict-present semantics when a receipt is supplied, because presented SCITT
+evidence that fails signature, Merkle proof, subject, or same-TL checks must
+reject rather than silently downgrade (ANS-6 §5.2, §9.7). A full-SCITT result
+requires the verified receipt event's `ansId`, `ansName`, and trusted TL origin
+to match the verified status token. Outcome cache keys preserve the exact
+token/receipt evidence tuple, so a full receipt result cannot elevate a later
+token-only connection.
 
 Badge fallback is allowed when SCITT headers are completely absent or no SCITT
 verifier is configured. Once SCITT evidence is presented to a configured

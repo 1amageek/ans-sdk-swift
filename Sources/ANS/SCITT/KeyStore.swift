@@ -145,7 +145,7 @@ public struct SCITTKeyStore: SCITTKeyLookup, Sendable, Hashable {
             }
 
             if let existing = merged[key.id] {
-                if existing.name != key.name {
+                if existing.name != key.name || existing.spkiDER != key.spkiDER {
                     collisions.append(key.id)
                 }
                 skippedDuplicate += 1
@@ -184,7 +184,7 @@ public struct SCITTKeyStore: SCITTKeyLookup, Sendable, Hashable {
             }
 
             if let existing = merged[key.id] {
-                if existing.name != key.name {
+                if existing.name != key.name || existing.spkiDER != key.spkiDER {
                     collisions.append(key.id)
                 }
                 skippedDuplicate += 1

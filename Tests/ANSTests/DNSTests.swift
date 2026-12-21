@@ -27,23 +27,42 @@ struct DNSTests {
     }
 
     @Test(.timeLimit(.minutes(1)))
-    func choosesPreferredRecordByNewestVersion() async throws {
+    func selectsExactVersionWithoutSiblingFallback() async throws {
         let host = try Host(rawValue: "agent.example.com")
-        let old = BadgeRecord(
+        let versionless = BadgeRecord(
+            formatVersion: .ansBadge1,
+            version: nil,
+            url: try URI(rawValue: "https://tl.example.com/v1/agents/versionless")
+        )
+        let v1 = BadgeRecord(
             formatVersion: .ansBadge1,
             version: try Version("1.0.0"),
-            url: try URI(rawValue: "https://tl.example.com/v1/agents/old")
+            url: try URI(rawValue: "https://tl.example.com/v1/agents/v1")
         )
-        let new = BadgeRecord(
-            formatVersion: .ansBadge1,
-            version: try Version("2.0.0"),
-            url: try URI(rawValue: "https://tl.example.com/v1/agents/new")
-        )
-        let discovery = BadgeDiscovery(resolver: StaticDNSResolver(records: [old, new]))
+        let discovery = BadgeDiscovery(resolver: StaticDNSResolver(records: [versionless, v1]))
 
-        let preferred = try await discovery.preferredRecord(for: host)
+        let matchedV1 = try await discovery.record(for: host, version: try Version("1.0.0"))
+        let matchedVersionless = try await discovery.record(for: host, version: nil)
+        let missingV2 = try await discovery.record(for: host, version: try Version("2.0.0"))
 
-        #expect(preferred?.version == (try Version("2.0.0")))
+        #expect(matchedV1 == v1)
+        #expect(matchedVersionless == versionless)
+        #expect(missingV2 == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func badgeURLValidatorFailsClosedByDefaultAndEnforcesAllowlist() throws {
+        let emptyValidator = BadgeURLValidator(trustedDomains: [])
+        let tlURL = try URI(rawValue: "https://transparency.ans.godaddy.com/v1/agents/agent-1")
+        #expect(!emptyValidator.validate(tlURL))
+
+        let trustedHost = try Host(rawValue: "transparency.ans.godaddy.com")
+        let validator = BadgeURLValidator(trustedDomains: [trustedHost])
+        #expect(validator.validate(tlURL))
+        #expect(!validator.validate(try URI(rawValue: "https://evil.transparency.ans.godaddy.com/v1/agents/agent-1")))
+        #expect(!validator.validate(try URI(rawValue: "https://transparency.ans.godaddy.com:8443/v1/agents/agent-1")))
+        #expect(!validator.validate(try URI(rawValue: "https://transparency.ans.godaddy.com/v1/../agents/agent-1")))
+        #expect(!validator.validate(try URI(rawValue: "https://transparency.ans.godaddy.com/v1/agents/agent-1?foo=bar")))
     }
 }
 

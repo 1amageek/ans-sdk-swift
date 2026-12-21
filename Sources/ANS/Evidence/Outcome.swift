@@ -27,6 +27,9 @@ public enum Outcome: Sendable, Hashable {
         case missingANSName
         case fingerprintMismatch(expected: Fingerprint, actual: Fingerprint)
         case certificateHostMismatch(expected: Host, actual: Host)
+        case certificateExpiredOrNotYetValid
+        case certificateNotValidForClientAuth
+        case agentIDMismatch(expected: Agent.ID, actual: Agent.ID?)
         case ansNameMismatch(expected: Name, actual: Name)
         case daneRequiredButMissing
         case daneMismatch

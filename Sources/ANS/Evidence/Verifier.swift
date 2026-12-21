@@ -50,72 +50,204 @@ public actor Verifier {
     public func verifyServer(
         host: Host,
         certificate: CertificateIdentity,
+        port: UInt16 = 443,
+        expectedAgentID: Agent.ID? = nil,
+        expectedName: Name? = nil,
         policy: Policy = .badgeRequired
     ) async throws(ANSFailure) -> Outcome {
-        if let cachedOutcome = verifyFreshServerCertificateCache(host: host, certificate: certificate, policy: policy) {
-            return try await applyDANE(host: host, certificate: certificate, current: cachedOutcome)
+        let now = SCITTClock.unixTime()
+        if let cachedOutcome = verifyFreshServerCertificateCache(
+            host: host,
+            certificate: certificate,
+            expectedAgentID: expectedAgentID,
+            expectedName: expectedName,
+            currentUnixTime: now,
+            policy: policy
+        ) {
+            return try await applyDANE(host: host, port: port, certificate: certificate, current: cachedOutcome)
         }
 
         do {
-            let badge = try await provider.badge(for: host)
-            guard let badge else {
+            let candidates: [Badge]
+            if let multiProvider = provider as? any MultiBadgeProviding {
+                candidates = try await multiProvider.badges(for: host)
+            } else if let single = try await provider.badge(for: host) {
+                candidates = [single]
+            } else {
+                candidates = []
+            }
+            guard !candidates.isEmpty else {
                 return .notANSAgent
             }
-            cache?.insert(badge, for: host)
-            let outcome = badgeVerifier.verifyServer(host: host, certificate: certificate, badge: badge, policy: policy)
-            guard outcome.allowsConnection else {
-                return outcome
+
+            var lastRejected: Outcome?
+            for badge in candidates {
+                if let version = badge.name?.version, badge.name?.host == host {
+                    cache?.insert(badge, for: host, version: version)
+                } else {
+                    cache?.insert(badge, for: host)
+                }
+                let outcome = badgeVerifier.verifyServer(
+                    host: host,
+                    certificate: certificate,
+                    badge: badge,
+                    expectedAgentID: expectedAgentID,
+                    expectedName: expectedName,
+                    currentUnixTime: now,
+                    policy: policy
+                )
+                if outcome.allowsConnection {
+                    return try await applyDANE(host: host, port: port, certificate: certificate, current: outcome)
+                }
+                lastRejected = outcome
             }
-            return try await applyDANE(host: host, certificate: certificate, current: outcome)
+            return lastRejected ?? .notANSAgent
         } catch {
             let outcome = try applyServerCertificateFailurePolicy(
                 host: host,
                 certificate: certificate,
+                expectedAgentID: expectedAgentID,
+                expectedName: expectedName,
+                currentUnixTime: now,
                 policy: policy,
                 cause: error
             )
             guard outcome.allowsConnection else {
                 return outcome
             }
-            return try await applyDANE(host: host, certificate: certificate, current: outcome)
+            return try await applyDANE(host: host, port: port, certificate: certificate, current: outcome)
         }
     }
 
     public func verifyClient(
         certificate: CertificateIdentity,
+        expectedHost: Host? = nil,
+        expectedAgentID: Agent.ID? = nil,
+        expectedName: Name? = nil,
         policy: Policy = .badgeRequired
     ) async throws(ANSFailure) -> Outcome {
+        let now = SCITTClock.unixTime()
         let host: Host
-        let name: Name
+        if let expectedHost {
+            host = expectedHost
+        } else if let expectedName {
+            host = expectedName.host
+        } else {
+            do {
+                host = try certificate.host()
+            } catch {
+                return .rejected(.missingCertificateHost)
+            }
+        }
+
+        let ansNames: [Name]
         do {
-            host = try certificate.host()
-            name = try certificate.ansName()
+            ansNames = try certificate.ansNames()
         } catch {
             return .rejected(.missingANSName)
         }
+        let version: Version?
+        if let expectedName {
+            version = expectedName.version
+        } else if let first = ansNames.first {
+            guard ansNames.allSatisfy({ $0 == first }) else {
+                return .rejected(.missingANSName)
+            }
+            version = first.version
+        } else {
+            version = nil
+        }
 
-        if let cachedOutcome = verifyFreshClientCache(host: host, version: name.version, certificate: certificate, policy: policy) {
-            return try await applyDANE(host: host, certificate: certificate, current: cachedOutcome)
+        if let version,
+           let cachedOutcome = verifyFreshClientCache(
+               host: host,
+               version: version,
+               certificate: certificate,
+               expectedAgentID: expectedAgentID,
+               expectedName: expectedName,
+               currentUnixTime: now,
+               policy: policy
+           ) {
+            return cachedOutcome
+        } else if version == nil,
+                  let cachedOutcome = verifyFreshClientCache(
+                      host: host,
+                      certificate: certificate,
+                      expectedAgentID: expectedAgentID,
+                      expectedName: expectedName,
+                      currentUnixTime: now,
+                      policy: policy
+                  ) {
+            return cachedOutcome
         }
 
         do {
-            let badge: Badge?
-            if let versionedProvider = provider as? any VersionedBadgeProviding {
-                badge = try await versionedProvider.badge(for: host, version: name.version)
-            } else {
-                badge = try await provider.badge(for: host)
+            if let version, let versionedProvider = provider as? any VersionedBadgeProviding {
+                guard let badge = try await versionedProvider.badge(for: host, version: version) else {
+                    return .notANSAgent
+                }
+                cache?.insert(badge, for: host, version: version)
+                return badgeVerifier.verifyClient(
+                    certificate: certificate,
+                    badge: badge,
+                    expectedAgentID: expectedAgentID,
+                    expectedName: expectedName,
+                    currentUnixTime: now,
+                    policy: policy
+                )
             }
-            guard let badge else {
+            if version == nil, let multiProvider = provider as? any MultiBadgeProviding {
+                let candidates = try await multiProvider.badges(for: host)
+                guard !candidates.isEmpty else {
+                    return .notANSAgent
+                }
+                var bestFailure: Outcome?
+                for candidate in candidates {
+                    let outcome = badgeVerifier.verifyClient(
+                        certificate: certificate,
+                        badge: candidate,
+                        expectedAgentID: expectedAgentID,
+                        expectedName: expectedName,
+                        currentUnixTime: now,
+                        policy: policy
+                    )
+                    if outcome.allowsConnection {
+                        cache?.insert(candidate, for: host)
+                        return outcome
+                    }
+                    if bestFailure == nil {
+                        bestFailure = outcome
+                    }
+                }
+                return bestFailure ?? .notANSAgent
+            }
+            guard let badge = try await provider.badge(for: host) else {
                 return .notANSAgent
             }
-            cache?.insert(badge, for: host, version: name.version)
-            let outcome = badgeVerifier.verifyClient(certificate: certificate, badge: badge, policy: policy)
-            guard outcome.allowsConnection else {
-                return outcome
+            if let version {
+                cache?.insert(badge, for: host, version: version)
+            } else {
+                cache?.insert(badge, for: host)
             }
-            return try await applyDANE(host: host, certificate: certificate, current: outcome)
+            return badgeVerifier.verifyClient(
+                certificate: certificate,
+                badge: badge,
+                expectedAgentID: expectedAgentID,
+                expectedName: expectedName,
+                currentUnixTime: now,
+                policy: policy
+            )
         } catch {
-            return try applyClientFailurePolicy(host: host, version: name.version, certificate: certificate, policy: policy, cause: error)
+            return try applyClientFailurePolicy(
+                host: host,
+                version: version,
+                certificate: certificate,
+                expectedAgentID: expectedAgentID,
+                expectedName: expectedName,
+                currentUnixTime: now,
+                policy: policy,
+                cause: error
+            )
         }
     }
 
@@ -123,23 +255,43 @@ public actor Verifier {
         host: Host,
         certificate: CertificateIdentity,
         headers: SCITTHeaders,
+        port: UInt16 = 443,
+        expectedAgentID: Agent.ID? = nil,
+        expectedName: Name? = nil,
         policy: Policy = .badgeRequired,
         scittPolicy: SCITTPolicy = .withBadgeFallback
     ) async throws(ANSFailure) -> Outcome {
         var badgeFallback: Outcome?
         if scittPolicy == .badgeWithSCITTEnhancement {
-            let badgeOutcome = try await verifyServer(host: host, certificate: certificate, policy: policy)
+            let badgeOutcome = try await verifyServer(
+                host: host,
+                certificate: certificate,
+                port: port,
+                expectedAgentID: expectedAgentID,
+                expectedName: expectedName,
+                policy: policy
+            )
             guard badgeOutcome.allowsConnection, !headers.isEmpty else {
                 return badgeOutcome
             }
             badgeFallback = badgeOutcome
         }
 
-        guard !headers.isEmpty else {
+        guard headers.hasStatusToken else {
             if scittPolicy == .requireSCITT {
-                throw .scitt(.missingHeaders)
+                throw headers.isEmpty ? .scitt(.missingHeaders) : .scitt(.partialHeaders)
             }
-            return try await verifyServer(host: host, certificate: certificate, policy: policy)
+            if let badgeFallback {
+                return badgeFallback
+            }
+            return try await verifyServer(
+                host: host,
+                certificate: certificate,
+                port: port,
+                expectedAgentID: expectedAgentID,
+                expectedName: expectedName,
+                policy: policy
+            )
         }
         guard let scittConnectionVerifier else {
             if scittPolicy == .requireSCITT {
@@ -148,41 +300,71 @@ public actor Verifier {
             if let badgeFallback {
                 return badgeFallback
             }
-            return try await verifyServer(host: host, certificate: certificate, policy: policy)
+            return try await verifyServer(
+                host: host,
+                certificate: certificate,
+                port: port,
+                expectedAgentID: expectedAgentID,
+                expectedName: expectedName,
+                policy: policy
+            )
         }
         let outcome = try await scittConnectionVerifier.verify(
             headers: headers,
             certificate: certificate,
             host: host,
+            expectedAgentID: expectedAgentID,
+            expectedName: expectedName,
             role: .server,
             receiptPolicy: scittPolicy.receiptPolicy
         ).includingBadge(badgeFallback?.badge)
         guard outcome.allowsConnection else {
             return outcome
         }
-        return try await applyDANE(host: host, certificate: certificate, current: outcome)
+        return try await applyDANE(host: host, port: port, certificate: certificate, current: outcome)
     }
 
     public func verifyClientWithSCITT(
         certificate: CertificateIdentity,
         headers: SCITTHeaders,
+        expectedHost: Host? = nil,
+        expectedAgentID: Agent.ID? = nil,
+        expectedName: Name? = nil,
         policy: Policy = .badgeRequired,
         scittPolicy: SCITTPolicy = .withBadgeFallback
     ) async throws(ANSFailure) -> Outcome {
+        guard certificate.permitsMTLSClientAuth else {
+            return .rejected(.certificateNotValidForClientAuth)
+        }
         var badgeFallback: Outcome?
         if scittPolicy == .badgeWithSCITTEnhancement {
-            let badgeOutcome = try await verifyClient(certificate: certificate, policy: policy)
+            let badgeOutcome = try await verifyClient(
+                certificate: certificate,
+                expectedHost: expectedHost,
+                expectedAgentID: expectedAgentID,
+                expectedName: expectedName,
+                policy: policy
+            )
             guard badgeOutcome.allowsConnection, !headers.isEmpty else {
                 return badgeOutcome
             }
             badgeFallback = badgeOutcome
         }
 
-        guard !headers.isEmpty else {
+        guard headers.hasStatusToken else {
             if scittPolicy == .requireSCITT {
-                throw .scitt(.missingHeaders)
+                throw headers.isEmpty ? .scitt(.missingHeaders) : .scitt(.partialHeaders)
             }
-            return try await verifyClient(certificate: certificate, policy: policy)
+            if let badgeFallback {
+                return badgeFallback
+            }
+            return try await verifyClient(
+                certificate: certificate,
+                expectedHost: expectedHost,
+                expectedAgentID: expectedAgentID,
+                expectedName: expectedName,
+                policy: policy
+            )
         }
         guard let scittConnectionVerifier else {
             if scittPolicy == .requireSCITT {
@@ -191,25 +373,23 @@ public actor Verifier {
             if let badgeFallback {
                 return badgeFallback
             }
-            return try await verifyClient(certificate: certificate, policy: policy)
+            return try await verifyClient(
+                certificate: certificate,
+                expectedHost: expectedHost,
+                expectedAgentID: expectedAgentID,
+                expectedName: expectedName,
+                policy: policy
+            )
         }
-        let host: Host
-        do {
-            host = try certificate.host()
-        } catch {
-            return .rejected(.missingCertificateHost)
-        }
-        let outcome = try await scittConnectionVerifier.verify(
+        return try await scittConnectionVerifier.verify(
             headers: headers,
             certificate: certificate,
-            host: host,
+            host: expectedHost ?? expectedName?.host,
+            expectedAgentID: expectedAgentID,
+            expectedName: expectedName,
             role: .identity,
             receiptPolicy: scittPolicy.receiptPolicy
         ).includingBadge(badgeFallback?.badge)
-        guard outcome.allowsConnection else {
-            return outcome
-        }
-        return try await applyDANE(host: host, certificate: certificate, current: outcome)
     }
 
     @discardableResult
@@ -251,8 +431,38 @@ public actor Verifier {
 
     private func verifyFreshClientCache(
         host: Host,
+        certificate: CertificateIdentity,
+        expectedAgentID: Agent.ID?,
+        expectedName: Name?,
+        currentUnixTime: Int64,
+        policy: Policy
+    ) -> Outcome? {
+        guard let cache else {
+            return nil
+        }
+        for entry in cache.entries(for: host) {
+            let outcome = badgeVerifier.verifyClient(
+                certificate: certificate,
+                badge: entry.badge,
+                expectedAgentID: expectedAgentID,
+                expectedName: expectedName,
+                currentUnixTime: currentUnixTime,
+                policy: policy
+            )
+            if outcome.allowsConnection {
+                return outcome
+            }
+        }
+        return nil
+    }
+
+    private func verifyFreshClientCache(
+        host: Host,
         version: Version,
         certificate: CertificateIdentity,
+        expectedAgentID: Agent.ID?,
+        expectedName: Name?,
+        currentUnixTime: Int64,
         policy: Policy
     ) -> Outcome? {
         guard let cache else {
@@ -261,7 +471,14 @@ public actor Verifier {
         guard let entry = cache.entry(for: host, version: version) else {
             return nil
         }
-        let outcome = badgeVerifier.verifyClient(certificate: certificate, badge: entry.badge, policy: policy)
+        let outcome = badgeVerifier.verifyClient(
+            certificate: certificate,
+            badge: entry.badge,
+            expectedAgentID: expectedAgentID,
+            expectedName: expectedName,
+            currentUnixTime: currentUnixTime,
+            policy: policy
+        )
         if outcome.allowsConnection {
             return outcome
         }
@@ -271,6 +488,9 @@ public actor Verifier {
     private func verifyFreshServerCertificateCache(
         host: Host,
         certificate: CertificateIdentity,
+        expectedAgentID: Agent.ID?,
+        expectedName: Name?,
+        currentUnixTime: Int64,
         policy: Policy
     ) -> Outcome? {
         guard let cache else {
@@ -281,6 +501,9 @@ public actor Verifier {
                 host: host,
                 certificate: certificate,
                 badge: entry.badge,
+                expectedAgentID: expectedAgentID,
+                expectedName: expectedName,
+                currentUnixTime: currentUnixTime,
                 policy: policy
             )
             if outcome.allowsConnection {
@@ -316,8 +539,11 @@ public actor Verifier {
 
     private func applyClientFailurePolicy(
         host: Host,
-        version: Version,
+        version: Version?,
         certificate: CertificateIdentity,
+        expectedAgentID: Agent.ID?,
+        expectedName: Name?,
+        currentUnixTime: Int64,
         policy: Policy,
         cause: ANSFailure
     ) throws(ANSFailure) -> Outcome {
@@ -330,12 +556,24 @@ public actor Verifier {
             guard let cache else {
                 throw cause
             }
-            guard let entry = cache.staleEntry(for: host, version: version, maximumStaleness: maximumStaleness) else {
-                throw cause
+            let candidates: [Cache.Entry]
+            if let version {
+                candidates = cache.staleEntry(for: host, version: version, maximumStaleness: maximumStaleness).map { [$0] } ?? []
+            } else {
+                candidates = cache.staleEntries(for: host, maximumStaleness: maximumStaleness)
             }
-            let outcome = badgeVerifier.verifyClient(certificate: certificate, badge: entry.badge, policy: policy)
-            if outcome.allowsConnection {
-                return .degraded(.staleCachedBadge, evidence: .badge(entry.badge))
+            for entry in candidates {
+                let outcome = badgeVerifier.verifyClient(
+                    certificate: certificate,
+                    badge: entry.badge,
+                    expectedAgentID: expectedAgentID,
+                    expectedName: expectedName,
+                    currentUnixTime: currentUnixTime,
+                    policy: policy
+                )
+                if outcome.allowsConnection {
+                    return .degraded(.staleCachedBadge, evidence: .badge(entry.badge))
+                }
             }
             throw cause
         }
@@ -344,6 +582,9 @@ public actor Verifier {
     private func applyServerCertificateFailurePolicy(
         host: Host,
         certificate: CertificateIdentity,
+        expectedAgentID: Agent.ID?,
+        expectedName: Name?,
+        currentUnixTime: Int64,
         policy: Policy,
         cause: ANSFailure
     ) throws(ANSFailure) -> Outcome {
@@ -361,6 +602,9 @@ public actor Verifier {
                     host: host,
                     certificate: certificate,
                     badge: entry.badge,
+                    expectedAgentID: expectedAgentID,
+                    expectedName: expectedName,
+                    currentUnixTime: currentUnixTime,
                     policy: policy
                 )
                 if outcome.allowsConnection {
@@ -396,7 +640,12 @@ public actor Verifier {
         return nil
     }
 
-    private func applyDANE(host: Host, certificate: CertificateIdentity, current: Outcome) async throws(ANSFailure) -> Outcome {
+    private func applyDANE(
+        host: Host,
+        port: UInt16,
+        certificate: CertificateIdentity,
+        current: Outcome
+    ) async throws(ANSFailure) -> Outcome {
         guard danePolicy.shouldVerify else {
             return current
         }
@@ -406,11 +655,14 @@ public actor Verifier {
 
         do {
             let records: [TLSARecord]
-            switch try await dnsResolver.lookupTLSARecords(for: host, port: 443) {
+            switch try await dnsResolver.lookupTLSARecords(for: host, port: port) {
             case .found(let found):
                 records = found
             case .notFound:
                 records = []
+            case .dnssecFailed:
+                // ANS-6 §5.3: DNSSEC bogus MUST always reject.
+                return .rejected(.dnsFailure("DNSSEC validation failed"))
             }
             let result = DANE.verify(certificate: certificate, records: records, policy: danePolicy)
             guard result.isAcceptable(for: danePolicy) else {

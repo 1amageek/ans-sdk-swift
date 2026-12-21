@@ -116,7 +116,7 @@ public struct Identity: Sendable, Hashable, Identifiable {
         public let id: ID
         public let kind: WireValue
         public let value: String
-        public let status: Status
+        public let status: Status?
         public let linkedAt: String?
         public let linkLogID: String?
         public let keysLogID: String?
@@ -126,7 +126,7 @@ public struct Identity: Sendable, Hashable, Identifiable {
             id: ID,
             kind: WireValue,
             value: String,
-            status: Status,
+            status: Status? = nil,
             linkedAt: String? = nil,
             linkLogID: String? = nil,
             keysLogID: String? = nil,
@@ -140,6 +140,21 @@ public struct Identity: Sendable, Hashable, Identifiable {
             self.linkLogID = linkLogID
             self.keysLogID = keysLogID
             self.keys = keys
+        }
+    }
+
+    public struct EthereumSignature: Sendable, Hashable {
+        public enum Encoding: String, Sendable, Hashable {
+            case eip191
+            case eip712
+        }
+
+        public let encoding: Encoding
+        public let signature: String
+
+        public init(encoding: Encoding, signature: String) {
+            self.encoding = encoding
+            self.signature = signature
         }
     }
 
@@ -289,7 +304,7 @@ extension Identity.LinkedIdentity: Codable {
             id: try container.decode(Identity.ID.self, forKey: .id),
             kind: try container.decode(WireValue.self, forKey: .kind),
             value: try container.decode(String.self, forKey: .value),
-            status: try container.decode(Identity.Status.self, forKey: .status),
+            status: try container.decodeIfPresent(Identity.Status.self, forKey: .status),
             linkedAt: try container.decodeIfPresent(String.self, forKey: .linkedAt),
             linkLogID: try container.decodeIfPresent(String.self, forKey: .linkLogID),
             keysLogID: try container.decodeIfPresent(String.self, forKey: .keysLogID),
@@ -301,4 +316,6 @@ extension Identity.Page: Codable {}
 extension Identity.LinkedAgentPage: Codable {}
 extension Identity.LinkedIdentityPage: Codable {}
 extension Identity.LinkResult: Codable {}
+extension Identity.EthereumSignature.Encoding: Codable {}
+extension Identity.EthereumSignature: Codable {}
 #endif

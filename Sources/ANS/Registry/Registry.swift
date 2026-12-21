@@ -11,6 +11,12 @@ public protocol Registry: Sendable {
     func challengeDetails(agentID: Agent.ID) async throws(ANSFailure) -> [Registration.Challenge]
     func verifyACME(agentID: Agent.ID) async throws(ANSFailure) -> Registration.Status
     func validateRegistration(agentID: Agent.ID) async throws(ANSFailure) -> Registration.Status
+    func startDomainValidation(
+        agentID: Agent.ID,
+        domain: Host?,
+        method: Registration.DomainValidationMethod
+    ) async throws(ANSFailure) -> Registration.DomainValidationChallenge
+    func verifyDomainChallenge(agentID: Agent.ID, validationID: String) async throws(ANSFailure) -> Registration.DomainProof
     func verifyDNS(agentID: Agent.ID) async throws(ANSFailure) -> Registration.Status
     func verifyDNSRecords(agentID: Agent.ID) async throws(ANSFailure) -> Registration.Status
     func search(_ search: Search) async throws(ANSFailure) -> Search.Result
@@ -19,6 +25,15 @@ public protocol Registry: Sendable {
     func agentCertificates(agentID: Agent.ID, kind: Certificate.Kind) async throws(ANSFailure) -> [Certificate]
     func submitCSR(agentID: Agent.ID, kind: Certificate.Kind, pem: String) async throws(ANSFailure) -> CSRSubmission
     func submitAgentCSR(agentID: Agent.ID, kind: Certificate.Kind, pem: String) async throws(ANSFailure) -> CSRSubmission
+    func submitIdentityCertificate(
+        agentID: Agent.ID,
+        request: Registration.IdentityCertificateSubmission
+    ) async throws(ANSFailure) -> Registration.IdentityCertificateResult
+    func retireCertificate(
+        agentID: Agent.ID,
+        kind: Certificate.Kind,
+        fingerprint: Fingerprint
+    ) async throws(ANSFailure)
     func csrStatus(agentID: Agent.ID, csrID: String) async throws(ANSFailure) -> CSR
     func agentCSRStatus(agentID: Agent.ID, csrID: String) async throws(ANSFailure) -> CSR
     func submitServerCertificateRenewal(
@@ -36,6 +51,7 @@ public protocol Registry: Sendable {
     func identity(id: Identity.ID) async throws(ANSFailure) -> Identity.Details
     func rotateIdentity(id: Identity.ID, value: String) async throws(ANSFailure) -> Identity.ChallengeRound
     func verifyIdentityControl(id: Identity.ID, signedProofs: [String]) async throws(ANSFailure) -> Identity.Details
+    func verifyIdentityControl(id: Identity.ID, ethSignature: Identity.EthereumSignature) async throws(ANSFailure) -> Identity.Details
     func revokeIdentity(id: Identity.ID) async throws(ANSFailure) -> Identity.Details
     func linkIdentity(id: Identity.ID, agentIDs: [Agent.ID]) async throws(ANSFailure) -> Identity.LinkResult
     func unlinkIdentity(id: Identity.ID, agentID: Agent.ID) async throws(ANSFailure)

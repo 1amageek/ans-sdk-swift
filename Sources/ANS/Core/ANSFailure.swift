@@ -5,6 +5,7 @@ public enum ANSFailure: Error, Sendable, Equatable {
     case verification(VerificationError)
     case crypto(CryptoError)
     case scitt(SCITTError)
+    case dpop(DPoPError)
     case serialization(SerializationError)
     case http(HTTPError)
     case agentClient(AgentClientError)
@@ -26,6 +27,8 @@ public enum ANSFailure: Error, Sendable, Equatable {
             self = .crypto(error)
         case let error as SCITTError:
             self = .scitt(error)
+        case let error as DPoPError:
+            self = .dpop(error)
         case let error as SerializationError:
             self = .serialization(error)
         case let error as HTTPError:

@@ -5,6 +5,7 @@ public struct VerifiedReceipt: Sendable, Hashable {
     public let eventBytes: Bytes
     public let subject: ReceiptSubject
     public let keyID: Bytes
+    public let keyOrigin: String?
     public let issuer: String?
     public let issuedAt: Int64?
 
@@ -15,6 +16,7 @@ public struct VerifiedReceipt: Sendable, Hashable {
         eventBytes: Bytes,
         subject: ReceiptSubject,
         keyID: Bytes,
+        keyOrigin: String? = nil,
         issuer: String? = nil,
         issuedAt: Int64? = nil
     ) throws(SCITTError) {
@@ -39,6 +41,7 @@ public struct VerifiedReceipt: Sendable, Hashable {
         self.eventBytes = eventBytes
         self.subject = subject
         self.keyID = keyID
+        self.keyOrigin = keyOrigin
         self.issuer = issuer
         self.issuedAt = issuedAt
     }

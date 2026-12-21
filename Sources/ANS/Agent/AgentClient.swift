@@ -14,17 +14,20 @@ public struct AgentClient: Sendable {
     private let verifier: Verifier
     private let verifyServer: Bool
     private let scittPolicy: SCITTPolicy
+    private let headerSupplier: SCITTHeaderSupplier?
 
     public init(
         transport: any Transport,
         verifier: Verifier,
         verifyServer: Bool = true,
-        scittPolicy: SCITTPolicy = .withBadgeFallback
+        scittPolicy: SCITTPolicy = .withBadgeFallback,
+        headerSupplier: SCITTHeaderSupplier? = nil
     ) {
         self.transport = transport
         self.verifier = verifier
         self.verifyServer = verifyServer
         self.scittPolicy = scittPolicy
+        self.headerSupplier = headerSupplier
     }
 
     @discardableResult
@@ -53,10 +56,31 @@ public struct AgentClient: Sendable {
             guard request.uri.scheme == "https" else {
                 throw .agentClient(.verificationRequiresHTTPS(request.uri.rawValue))
             }
-            _ = try await verifier.prefetch(host: request.uri.host)
+            // ANS-6 §3.2 & §5.2: SCITT tier requires zero per-request DNS/TL lookups.
+            // Only prefetch when badge-first enhancement is selected; do not abort SCITT-capable requests on prefetch failure.
+            if scittPolicy == .badgeWithSCITTEnhancement {
+                _ = try await verifier.prefetch(host: request.uri.host)
+            }
         }
 
-        let response = try await transport.send(request)
+        var outgoingRequest = request
+        if let headerSupplier {
+            let scittOutgoing = await headerSupplier.currentHeaders().httpHeaders()
+            if !scittOutgoing.isEmpty {
+                var mergedHeaders = request.headers
+                for (key, value) in scittOutgoing where mergedHeaders[key] == nil {
+                    mergedHeaders[key] = value
+                }
+                outgoingRequest = Request(
+                    method: request.method,
+                    uri: request.uri,
+                    headers: mergedHeaders,
+                    body: request.body
+                )
+            }
+        }
+
+        let response = try await transport.send(outgoingRequest)
         guard verifyServer else {
             return AgentResponse(response: response, outcome: nil)
         }
@@ -69,16 +93,22 @@ public struct AgentClient: Sendable {
         }
 
         let scittHeaders = try withANSFailure {
-            try SCITTHeaders(httpHeaders: response.headers)
+            try SCITTHeaders(httpHeaderList: response.headerList.map { ($0.name, $0.value) })
         }
+        let port = UInt16(request.uri.port ?? 443)
         let outcome: Outcome
         if scittHeaders.isEmpty, scittPolicy == .withBadgeFallback {
-            outcome = try await verifier.verifyServer(host: request.uri.host, certificate: certificate)
+            outcome = try await verifier.verifyServer(
+                host: request.uri.host,
+                certificate: certificate,
+                port: port
+            )
         } else {
             outcome = try await verifier.verifyServerWithSCITT(
                 host: request.uri.host,
                 certificate: certificate,
                 headers: scittHeaders,
+                port: port,
                 scittPolicy: scittPolicy
             )
         }

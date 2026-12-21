@@ -44,6 +44,7 @@ public struct Agent: Sendable, Hashable, Identifiable {
     public let ttl: Int?
     public let registrationTimestamp: String?
     public let lastRenewalTimestamp: String?
+    public let domainValidation: Registration.DomainProof?
     public let links: [Registration.Link]
     public let identities: [Identity.LinkedIdentity]
 
@@ -60,6 +61,7 @@ public struct Agent: Sendable, Hashable, Identifiable {
         ttl: Int? = nil,
         registrationTimestamp: String? = nil,
         lastRenewalTimestamp: String? = nil,
+        domainValidation: Registration.DomainProof? = nil,
         links: [Registration.Link] = [],
         identities: [Identity.LinkedIdentity] = []
     ) {
@@ -75,6 +77,7 @@ public struct Agent: Sendable, Hashable, Identifiable {
         self.ttl = ttl
         self.registrationTimestamp = registrationTimestamp
         self.lastRenewalTimestamp = lastRenewalTimestamp
+        self.domainValidation = domainValidation
         self.links = links
         self.identities = identities
     }

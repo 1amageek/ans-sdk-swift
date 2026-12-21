@@ -8,11 +8,11 @@ public enum DANE {
 
         public func isAcceptable(for policy: DANEPolicy) -> Bool {
             switch (self, policy) {
-            case (.verified, _), (.skipped, _):
+            case (.verified, _):
                 return true
-            case (.noRecords, .validateIfPresent):
+            case (.skipped, .disabled), (.skipped, .validateIfPresent):
                 return true
-            case (.noRecords, .disabled):
+            case (.noRecords, .validateIfPresent), (.noRecords, .disabled):
                 return true
             default:
                 return false
@@ -20,6 +20,8 @@ public enum DANE {
         }
     }
 
+    /// ANS-6 §5.3: Only DNSSEC-authenticated TLSA records count toward a match.
+    /// Unsigned records are skipped under `.validateIfPresent` and fail under `.required`.
     public static func verify(
         certificate: CertificateIdentity,
         records: [TLSARecord],
@@ -32,11 +34,13 @@ public enum DANE {
             return .noRecords
         }
 
+        let authenticatedRecords = records.filter(\.dnssecSecure)
+        guard !authenticatedRecords.isEmpty else {
+            return policy.isRequired ? .dnssecFailed : .skipped
+        }
+
         var checked = 0
-        for record in records {
-            guard !policy.isRequired || record.dnssecSecure else {
-                return .dnssecFailed
-            }
+        for record in authenticatedRecords {
             guard let matches = record.matches(certificate: certificate) else {
                 continue
             }

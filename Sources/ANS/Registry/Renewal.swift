@@ -30,8 +30,8 @@ public enum Renewal {
         public let status: Registration.Status
         public let csrID: String?
         public let challenges: Challenges?
-        public let expiresAt: String
-        public let nextStep: Registration.Step
+        public let expiresAt: String?
+        public let nextStep: Registration.Step?
         public let links: [Registration.Link]
 
         public init(
@@ -39,8 +39,8 @@ public enum Renewal {
             status: Registration.Status,
             csrID: String? = nil,
             challenges: Challenges? = nil,
-            expiresAt: String,
-            nextStep: Registration.Step,
+            expiresAt: String? = nil,
+            nextStep: Registration.Step? = nil,
             links: [Registration.Link] = []
         ) {
             self.type = type
@@ -60,8 +60,8 @@ public enum Renewal {
         public let challenges: Challenges?
         public let tlsaDNSRecord: Registration.DNSRecord?
         public let failureReason: String?
-        public let expiresAt: String
-        public let nextStep: Registration.Step
+        public let expiresAt: String?
+        public let nextStep: Registration.Step?
 
         public init(
             type: WireValue,
@@ -70,8 +70,8 @@ public enum Renewal {
             challenges: Challenges? = nil,
             tlsaDNSRecord: Registration.DNSRecord? = nil,
             failureReason: String? = nil,
-            expiresAt: String,
-            nextStep: Registration.Step
+            expiresAt: String? = nil,
+            nextStep: Registration.Step? = nil
         ) {
             self.type = type
             self.status = status
@@ -131,8 +131,8 @@ extension Renewal.Submission: Codable {
             status: try container.decode(Registration.Status.self, forKey: .status),
             csrID: try container.decodeIfPresent(String.self, forKey: .csrID),
             challenges: try container.decodeIfPresent(Renewal.Challenges.self, forKey: .challenges),
-            expiresAt: try container.decode(String.self, forKey: .expiresAt),
-            nextStep: try container.decode(Registration.Step.self, forKey: .nextStep),
+            expiresAt: try container.decodeIfPresent(String.self, forKey: .expiresAt),
+            nextStep: try container.decodeIfPresent(Registration.Step.self, forKey: .nextStep),
             links: try container.decodeIfPresent([Registration.Link].self, forKey: .links) ?? []
         )
     }
@@ -158,8 +158,8 @@ extension Renewal.Status: Codable {
             challenges: try container.decodeIfPresent(Renewal.Challenges.self, forKey: .challenges),
             tlsaDNSRecord: try container.decodeIfPresent(Registration.DNSRecord.self, forKey: .tlsaDNSRecord),
             failureReason: try container.decodeIfPresent(String.self, forKey: .failureReason),
-            expiresAt: try container.decode(String.self, forKey: .expiresAt),
-            nextStep: try container.decode(Registration.Step.self, forKey: .nextStep)
+            expiresAt: try container.decodeIfPresent(String.self, forKey: .expiresAt),
+            nextStep: try container.decodeIfPresent(Registration.Step.self, forKey: .nextStep)
         )
     }
 }

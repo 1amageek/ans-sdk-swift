@@ -12,31 +12,24 @@ public struct BadgeDiscovery: Sendable {
             return records
         case .notFound:
             return []
+        case .dnssecFailed:
+            throw .verification(.dnsFailure("DNSSEC validation failed"))
         }
     }
 
-    public func record(for host: Host, version: Version) async throws(ANSFailure) -> BadgeRecord? {
-        let records = try await records(for: host)
-        if let exact = records.first(where: { $0.version == version }) {
-            return exact
-        }
-        return records.first(where: { $0.version == nil })
+    /// ANS-6 §8.1: Selects records matching the requested version (or versionless when nil).
+    /// Never falls back to a sibling registration with a different version presence.
+    public func records(for host: Host, version: Version?) async throws(ANSFailure) -> [BadgeRecord] {
+        let all = try await records(for: host)
+        return all.filter { $0.version == version }
+    }
+
+    public func record(for host: Host, version: Version?) async throws(ANSFailure) -> BadgeRecord? {
+        try await records(for: host, version: version).first
     }
 
     public func preferredRecord(for host: Host) async throws(ANSFailure) -> BadgeRecord? {
-        let records = try await records(for: host)
-        return records.sorted { lhs, rhs in
-            switch (lhs.version, rhs.version) {
-            case (.some(let lhsVersion), .some(let rhsVersion)):
-                return lhsVersion > rhsVersion
-            case (.some, .none):
-                return true
-            case (.none, .some):
-                return false
-            case (.none, .none):
-                return false
-            }
-        }.first
+        try await records(for: host).first
     }
 }
 #endif

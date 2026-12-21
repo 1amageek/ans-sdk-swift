@@ -37,13 +37,13 @@ public struct StatusTokenPayload: Sendable, Hashable {
         guard agentID.isUUID else {
             throw .invalidToken("Status token agent_id must be a UUID")
         }
-        guard issuedAt <= expiresAt else {
-            throw .invalidToken("Status token exp precedes iat")
+        guard issuedAt < expiresAt else {
+            throw .invalidToken("Status token exp must be after iat")
         }
-        guard validIdentityCertificates.allSatisfy({ $0.kind == .identity }) else {
+        guard validIdentityCertificates.allSatisfy({ $0.kind.isCompatibleWithIdentity }) else {
             throw .invalidToken("Identity certificate set contains a non-identity certificate")
         }
-        guard validServerCertificates.allSatisfy({ $0.kind == .server }) else {
+        guard validServerCertificates.allSatisfy({ $0.kind.isCompatibleWithServer }) else {
             throw .invalidToken("Server certificate set contains a non-server certificate")
         }
         self.agentID = agentID

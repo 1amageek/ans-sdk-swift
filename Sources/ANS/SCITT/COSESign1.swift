@@ -4,6 +4,7 @@ struct COSESign1: Sendable, Hashable {
     struct ProtectedHeader: Sendable, Hashable {
         let algorithm: Int64
         let keyID: Bytes
+        let contentType: String?
         let vds: Int64?
         let issuer: String?
         let issuedAt: Int64?
@@ -27,12 +28,8 @@ struct COSESign1: Sendable, Hashable {
             throw .invalidToken("Invalid COSE_Sign1 CBOR: \(error)")
         }
 
-        let arrayItem: CBOR.Item
-        switch outer.value {
-        case .tag(let tag, let item) where tag == 18:
-            arrayItem = item
-        default:
-            arrayItem = outer
+        guard case .tag(let tag, let arrayItem) = outer.value, tag == 18 else {
+            throw .invalidToken("COSE_Sign1 must carry CBOR tag 18")
         }
 
         guard case .array(let elements) = arrayItem.value, elements.count == 4 else {
@@ -123,6 +120,7 @@ struct COSESign1: Sendable, Hashable {
         return ProtectedHeader(
             algorithm: -7,
             keyID: keyID,
+            contentType: map[.int(3)]?.value.textValue,
             vds: map[.int(395)]?.value.intValue,
             issuer: cwtClaims.issuer,
             issuedAt: cwtClaims.issuedAt

@@ -76,4 +76,71 @@ struct ClientVerifierTests {
 
         #expect(outcome == .rejected(.badgeHostMismatch(expected: nameHost, actual: badgeHost)))
     }
+
+    @Test(.timeLimit(.minutes(1)))
+    func acceptsBYOCClientCertificateWithoutANSURISANAndWithWildcardDNSSAN() throws {
+        let host = try Host(rawValue: "agent.example.com")
+        let name = Name(host: host)
+        let fingerprint = try Fingerprint.sha256(bytes: [7, 8, 9])
+        let certificate = CertificateIdentity(
+            dnsNames: ["*.example.com"],
+            uriNames: [],
+            fingerprint: fingerprint
+        )
+        let badge = Badge(
+            name: name,
+            host: host,
+            status: .active,
+            serverFingerprints: [],
+            identityFingerprints: [fingerprint]
+        )
+
+        let outcome = BadgeVerifier().verifyClient(certificate: certificate, badge: badge)
+
+        #expect(outcome == .verified(.badge(badge)))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func rejectsCNOnlyCertificateWithoutDNSSAN() throws {
+        let host = try Host(rawValue: "agent.example.com")
+        let fingerprint = try Fingerprint.sha256(bytes: [4, 5, 6])
+        let cnOnly = CertificateIdentity(
+            commonName: host.rawValue,
+            dnsNames: [],
+            uriNames: [],
+            fingerprint: fingerprint
+        )
+        let badge = Badge(
+            host: host,
+            status: .active,
+            serverFingerprint: fingerprint
+        )
+
+        let outcome = BadgeVerifier().verifyServer(host: host, certificate: cnOnly, badge: badge)
+
+        #expect(outcome == .rejected(.missingCertificateHost))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func rejectsConflictingSecondANSURISAN() throws {
+        let host = try Host(rawValue: "agent.example.com")
+        let expected = Name(version: try Version("1.0.0"), host: host)
+        let conflicting = Name(version: try Version("2.0.0"), host: host)
+        let fingerprint = try Fingerprint.sha256(bytes: [1, 2, 3])
+        let certificate = CertificateIdentity(
+            dnsNames: [host.rawValue],
+            uriNames: [expected.rawValue, conflicting.rawValue],
+            fingerprint: fingerprint
+        )
+        let badge = Badge(
+            name: expected,
+            host: host,
+            status: .active,
+            identityFingerprint: fingerprint
+        )
+
+        let outcome = BadgeVerifier().verifyClient(certificate: certificate, badge: badge)
+
+        #expect(outcome == .rejected(.ansNameMismatch(expected: expected, actual: conflicting)))
+    }
 }

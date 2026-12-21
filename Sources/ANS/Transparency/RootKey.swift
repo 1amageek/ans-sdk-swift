@@ -1,3 +1,5 @@
+import Crypto
+
 public struct RootKey: Sendable, Hashable, Identifiable {
     public let id: String
     public let name: String
@@ -37,7 +39,7 @@ public struct RootKey: Sendable, Hashable, Identifiable {
     }
 
     public init(c2sp: String) throws(SCITTError) {
-        let parts = c2sp.split(separator: "+", omittingEmptySubsequences: false)
+        let parts = c2sp.split(separator: "+", maxSplits: 2, omittingEmptySubsequences: false)
         guard parts.count == 3, !parts[0].isEmpty else {
             throw SCITTError.invalidToken("Invalid C2SP root key format")
         }
@@ -59,6 +61,10 @@ public struct RootKey: Sendable, Hashable, Identifiable {
         }
         if spkiDER.first == 0x02 {
             spkiDER = spkiDER.slice(1..<spkiDER.count)
+        }
+        // ANS-6 §4.5: Parsers MUST recompute SHA-256(SPKI-DER)[0:4] and reject a disagreeing key_hash.
+        guard SHA256.hash(bytes: spkiDER).prefix(4).elementsEqual(keyID) else {
+            throw SCITTError.invalidToken("C2SP key_hash does not match SHA-256(SPKI-DER) prefix")
         }
 
         try self.init(name: String(parts[0]), keyID: keyID, spkiDER: spkiDER)

@@ -150,6 +150,10 @@ public struct Paths: Sendable, Hashable {
         "\(v2AgentPath(id: agentID))/verify-acme"
     }
 
+    public func domainValidationPath(agentID: Agent.ID) -> String {
+        "\(v2AgentPath(id: agentID))/domain-validation"
+    }
+
     public func verifyDNSRecordsPath(agentID: Agent.ID) -> String {
         "\(v2AgentPath(id: agentID))/verify-dns"
     }
@@ -167,6 +171,10 @@ public struct Paths: Sendable, Hashable {
             component = "identity"
         }
         return "\(v2AgentPath(id: agentID))/certificates/\(component)"
+    }
+
+    public func retireCertificatePath(agentID: Agent.ID, kind: Certificate.Kind, fingerprint: Fingerprint) -> String {
+        "\(agentCertificatesPath(agentID: agentID, kind: kind))/\(Hex.encode(fingerprint.bytes))"
     }
 
     public func agentCSRStatusPath(agentID: Agent.ID, csrID: String) -> String {

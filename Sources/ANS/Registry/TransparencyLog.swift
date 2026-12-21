@@ -3,6 +3,7 @@ public protocol TransparencyLog: Sendable {
     func badge(at uri: URI) async throws(ANSFailure) -> Badge
     func audit(agentID: Agent.ID, page: Page?) async throws(ANSFailure) -> TransparencyAudit
     func checkpoint() async throws(ANSFailure) -> Checkpoint
+    func checkpointHistory(query: CheckpointHistoryQuery) async throws(ANSFailure) -> CheckpointHistory
     func checkpointHistory(page: Page?) async throws(ANSFailure) -> CheckpointHistory
     func schema(version: String) async throws(ANSFailure) -> Bytes
     func receipt(agentID: Agent.ID) async throws(ANSFailure) -> Bytes

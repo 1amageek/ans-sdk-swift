@@ -25,8 +25,10 @@ public enum Registration {
         public let displayName: String
         public let host: Host
         public let endpoints: [Endpoint]
-        public let version: Version
+        public let version: Version?
         public let identityCSRPEM: String?
+        public let identityCertificatePEM: String?
+        public let identityCertificateChainPEM: String?
         public let serverCSRPEM: String?
         public let serverCertificatePEM: String?
         public let serverCertificateChainPEM: String?
@@ -37,8 +39,10 @@ public enum Registration {
             displayName: String,
             host: Host,
             endpoints: [Endpoint],
-            version: Version,
+            version: Version? = nil,
             identityCSRPEM: String? = nil,
+            identityCertificatePEM: String? = nil,
+            identityCertificateChainPEM: String? = nil,
             serverCSRPEM: String? = nil,
             serverCertificatePEM: String? = nil,
             serverCertificateChainPEM: String? = nil,
@@ -55,14 +59,39 @@ public enum Registration {
                 }
             }
 
+            if version == nil, Name.hasReservedVersionPrefix(for: host) {
+                throw ValidationError.reservedVersionPrefixHost(host)
+            }
+
             guard !endpoints.isEmpty else {
                 throw ValidationError.emptyEndpoints
             }
 
+            var seenProtocols: [Endpoint.ProtocolKind] = []
             for endpoint in endpoints {
                 guard endpoint.url.host == host else {
                     throw ValidationError.endpointHostMismatch(expected: host, actual: endpoint.url.host)
                 }
+                if let metadataURL = endpoint.metadataURL, metadataURL.host != host {
+                    throw ValidationError.metadataHostMismatch(expected: host, actual: metadataURL.host)
+                }
+                if seenProtocols.contains(endpoint.protocolKind) {
+                    throw ValidationError.duplicateProtocol(endpoint.protocolKind)
+                }
+                seenProtocols.append(endpoint.protocolKind)
+            }
+
+            if identityCSRPEM != nil, identityCertificatePEM != nil {
+                throw ValidationError.invalidCertificateInput("Supply at most one of identityCSRPEM and identityCertificatePEM")
+            }
+            if identityCertificateChainPEM != nil, identityCertificatePEM == nil {
+                throw ValidationError.invalidCertificateInput("identityCertificateChainPEM requires identityCertificatePEM")
+            }
+            if serverCSRPEM != nil, serverCertificatePEM != nil {
+                throw ValidationError.invalidCertificateInput("Supply at most one of serverCSRPEM and serverCertificatePEM")
+            }
+            if serverCertificateChainPEM != nil, serverCertificatePEM == nil {
+                throw ValidationError.invalidCertificateInput("serverCertificateChainPEM requires serverCertificatePEM")
             }
 
             self.displayName = displayName
@@ -70,12 +99,76 @@ public enum Registration {
             self.endpoints = endpoints
             self.version = version
             self.identityCSRPEM = identityCSRPEM
+            self.identityCertificatePEM = identityCertificatePEM
+            self.identityCertificateChainPEM = identityCertificateChainPEM
             self.serverCSRPEM = serverCSRPEM
             self.serverCertificatePEM = serverCertificatePEM
             self.serverCertificateChainPEM = serverCertificateChainPEM
             self.description = description
             self.discoveryProfiles = discoveryProfiles
         }
+    }
+
+    public enum DomainValidationMethod: String, Sendable, Hashable {
+        case dns01 = "DNS_01"
+        case http01 = "HTTP_01"
+    }
+
+    public struct DomainValidationChallenge: Sendable, Hashable {
+        public let validationID: String
+        public let domain: Host
+        public let challenge: Challenge
+
+        public init(validationID: String, domain: Host, challenge: Challenge) {
+            self.validationID = validationID
+            self.domain = domain
+            self.challenge = challenge
+        }
+    }
+
+    public struct DomainProof: Sendable, Hashable {
+        public let domain: Host
+        public let method: DomainValidationMethod
+        public let validatedAt: String
+        public let reusableUntil: String
+        public let reusable: Bool
+
+        public init(
+            domain: Host,
+            method: DomainValidationMethod,
+            validatedAt: String,
+            reusableUntil: String,
+            reusable: Bool
+        ) {
+            self.domain = domain
+            self.method = method
+            self.validatedAt = validatedAt
+            self.reusableUntil = reusableUntil
+            self.reusable = reusable
+        }
+    }
+
+    public struct IdentityCertificateSubmission: Sendable, Hashable {
+        public let csrPEM: String?
+        public let identityCertificatePEM: String?
+        public let identityCertificateChainPEM: String?
+
+        public init(csrPEM: String) {
+            self.csrPEM = csrPEM
+            self.identityCertificatePEM = nil
+            self.identityCertificateChainPEM = nil
+        }
+
+        public init(identityCertificatePEM: String, identityCertificateChainPEM: String? = nil) {
+            self.csrPEM = nil
+            self.identityCertificatePEM = identityCertificatePEM
+            self.identityCertificateChainPEM = identityCertificateChainPEM
+        }
+    }
+
+    public enum IdentityCertificateResult: Sendable, Hashable {
+        case csr(CSRSubmission)
+        case binding(Fingerprint)
     }
 
     public struct Pending: Sendable, Hashable {
@@ -188,4 +281,14 @@ extension Registration.Step: Codable {}
 extension Registration.Challenge: Codable {}
 extension Registration.DNSRecord: Codable {}
 extension Registration.Link: Codable {}
+extension Registration.DomainValidationMethod: Codable {}
+extension Registration.DomainValidationChallenge: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case validationID = "validationId"
+        case domain
+        case challenge
+    }
+}
+extension Registration.DomainProof: Codable {}
+extension Registration.IdentityCertificateSubmission: Codable {}
 #endif

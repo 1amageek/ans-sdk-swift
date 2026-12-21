@@ -10,12 +10,11 @@ public enum ReceiptPolicy: Sendable, Hashable {
 }
 
 extension SCITTPolicy {
+    /// ANS-6 §5.2 & §9.7: Present SCITT evidence that fails verification MUST reject, never silently downgrade.
     var receiptPolicy: ReceiptPolicy {
         switch self {
-        case .requireSCITT:
+        case .requireSCITT, .withBadgeFallback, .badgeWithSCITTEnhancement:
             .strict
-        case .withBadgeFallback, .badgeWithSCITTEnhancement:
-            .optional
         }
     }
 }

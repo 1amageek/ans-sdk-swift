@@ -7,6 +7,9 @@ public struct RegistryClient: Registry {
     }
 
     public func register(_ request: Registration.Request) async throws(ANSFailure) -> Registration.Pending {
+        guard let version = request.version else {
+            throw .validation(.missingVersion)
+        }
         guard request.identityCSRPEM != nil else {
             throw .validation(.missingIdentityCSRPEM)
         }
@@ -14,7 +17,7 @@ public struct RegistryClient: Registry {
         let response = try await client.post(
             RegistrationPendingDTO.self,
             path: client.paths.registerPath,
-            body: RegistrationRequestDTO(request)
+            body: RegistrationRequestDTO(request, version: version)
         )
         return try response.pending(requiresAgentID: false)
     }
@@ -63,6 +66,32 @@ public struct RegistryClient: Registry {
 
     public func validateRegistration(agentID: Agent.ID) async throws(ANSFailure) -> Registration.Status {
         try await client.post(StatusDTO.self, path: client.paths.validateRegistrationPath(agentID: agentID)).status
+    }
+
+    public func startDomainValidation(
+        agentID: Agent.ID,
+        domain: Host? = nil,
+        method: Registration.DomainValidationMethod = .dns01
+    ) async throws(ANSFailure) -> Registration.DomainValidationChallenge {
+        let body = DomainValidationStartRequestDTO(domain: domain?.rawValue, method: method.rawValue)
+        let response = try await client.post(
+            DomainValidationChallengeDTO.self,
+            path: client.paths.domainValidationPath(agentID: agentID),
+            body: body
+        )
+        return try response.domainValidationChallenge()
+    }
+
+    public func verifyDomainChallenge(
+        agentID: Agent.ID,
+        validationID: String
+    ) async throws(ANSFailure) -> Registration.DomainProof {
+        let body = VerifyDomainChallengeRequestDTO(validationId: validationID)
+        return try await client.post(
+            Registration.DomainProof.self,
+            path: client.paths.validateRegistrationPath(agentID: agentID),
+            body: body
+        )
     }
 
     public func verifyDNS(agentID: Agent.ID) async throws(ANSFailure) -> Registration.Status {
@@ -117,6 +146,28 @@ public struct RegistryClient: Registry {
             body: CSRRequestDTO(csrPEM: pem)
         )
         return response.submission()
+    }
+
+    public func submitIdentityCertificate(
+        agentID: Agent.ID,
+        request: Registration.IdentityCertificateSubmission
+    ) async throws(ANSFailure) -> Registration.IdentityCertificateResult {
+        let response = try await client.post(
+            IdentityCertificateSubmissionResponseDTO.self,
+            path: client.paths.agentCertificatesPath(agentID: agentID, kind: .identity),
+            body: request
+        )
+        return try response.result()
+    }
+
+    public func retireCertificate(
+        agentID: Agent.ID,
+        kind: Certificate.Kind,
+        fingerprint: Fingerprint
+    ) async throws(ANSFailure) {
+        try await client.delete(
+            path: client.paths.retireCertificatePath(agentID: agentID, kind: kind, fingerprint: fingerprint)
+        )
     }
 
     public func csrStatus(agentID: Agent.ID, csrID: String) async throws(ANSFailure) -> CSR {
@@ -209,7 +260,18 @@ public struct RegistryClient: Registry {
         try await client.post(
             Identity.Details.self,
             path: client.paths.verifyIdentityControlPath(id: id),
-            body: VerifyControlRequestDTO(signedProofs: signedProofs)
+            body: VerifyControlRequestDTO(signedProofs: signedProofs, ethSignature: nil)
+        )
+    }
+
+    public func verifyIdentityControl(
+        id: Identity.ID,
+        ethSignature: Identity.EthereumSignature
+    ) async throws(ANSFailure) -> Identity.Details {
+        try await client.post(
+            Identity.Details.self,
+            path: client.paths.verifyIdentityControlPath(id: id),
+            body: VerifyControlRequestDTO(signedProofs: nil, ethSignature: ethSignature)
         )
     }
 
@@ -256,9 +318,8 @@ private struct RegistrationRequestDTO: Encodable {
     let serverCsrPEM: String?
     let version: String
     let endpoints: [EndpointDTO]
-    let discoveryProfiles: [String]
 
-    init(_ request: Registration.Request) {
+    init(_ request: Registration.Request, version: Version) {
         self.agentDisplayName = request.displayName
         self.agentHost = request.host.rawValue
         self.agentDescription = request.description
@@ -266,9 +327,8 @@ private struct RegistrationRequestDTO: Encodable {
         self.serverCertificatePEM = request.serverCertificatePEM
         self.serverCertificateChainPEM = request.serverCertificateChainPEM
         self.serverCsrPEM = request.serverCSRPEM
-        self.version = request.version.rawValue
+        self.version = version.rawValue
         self.endpoints = request.endpoints.map(EndpointDTO.init)
-        self.discoveryProfiles = request.discoveryProfiles.map(\.rawValue)
     }
 }
 
@@ -277,10 +337,13 @@ private struct AgentRegistrationRequestDTO: Encodable {
     let agentHost: String
     let agentDescription: String?
     let identityCsrPEM: String?
+    let identityCertificatePEM: String?
+    let identityCertificateChainPEM: String?
     let serverCertificatePEM: String?
     let serverCertificateChainPEM: String?
     let serverCsrPEM: String?
-    let version: String
+    let version: String?
+    let discoveryProfiles: [String]?
     let endpoints: [EndpointDTO]
 
     init(_ request: Registration.Request) {
@@ -288,10 +351,13 @@ private struct AgentRegistrationRequestDTO: Encodable {
         self.agentHost = request.host.rawValue
         self.agentDescription = request.description
         self.identityCsrPEM = request.identityCSRPEM
+        self.identityCertificatePEM = request.identityCertificatePEM
+        self.identityCertificateChainPEM = request.identityCertificateChainPEM
         self.serverCertificatePEM = request.serverCertificatePEM
         self.serverCertificateChainPEM = request.serverCertificateChainPEM
         self.serverCsrPEM = request.serverCSRPEM
-        self.version = request.version.rawValue
+        self.version = request.version?.rawValue
+        self.discoveryProfiles = request.discoveryProfiles.isEmpty ? nil : request.discoveryProfiles.map(\.rawValue)
         self.endpoints = request.endpoints.map(EndpointDTO.init)
     }
 }
@@ -302,8 +368,8 @@ private struct EndpointDTO: Codable {
     let metaDataHash: String?
     let documentationUrl: String?
     let `protocol`: String
-    let transports: [String]
-    let functions: [FunctionDTO]
+    let transports: [String]?
+    let functions: [FunctionDTO]?
 
     init(_ endpoint: Endpoint) {
         self.agentUrl = endpoint.url.rawValue
@@ -311,8 +377,8 @@ private struct EndpointDTO: Codable {
         self.metaDataHash = endpoint.metadataHash?.rawValue
         self.documentationUrl = endpoint.documentationURL?.rawValue
         self.protocol = endpoint.protocolKind.rawValue
-        self.transports = endpoint.transports.map(\.rawValue)
-        self.functions = endpoint.functions.map(FunctionDTO.init)
+        self.transports = endpoint.transports.isEmpty ? nil : endpoint.transports.map(\.rawValue)
+        self.functions = endpoint.functions.isEmpty ? nil : endpoint.functions.map(FunctionDTO.init)
     }
 
     func endpoint() throws(ANSFailure) -> Endpoint {
@@ -320,11 +386,11 @@ private struct EndpointDTO: Codable {
             try Endpoint(
                 url: URI(rawValue: agentUrl),
                 protocolKind: Endpoint.ProtocolKind(rawValue: `protocol`),
-                transports: transports.map(Endpoint.TransportKind.init(rawValue:)),
+                transports: (transports ?? []).map(Endpoint.TransportKind.init(rawValue:)),
                 metadataURL: metaDataUrl.map { try URI(rawValue: $0) },
                 metadataHash: try metaDataHash.map(Fingerprint.init(rawValue:)),
                 documentationURL: documentationUrl.map { try URI(rawValue: $0) },
-                functions: functions.map { $0.function() }
+                functions: (functions ?? []).map { $0.function() }
             )
         }
     }
@@ -479,6 +545,7 @@ private struct AgentDetailsDTO: Decodable {
     let ttl: Int?
     let registrationTimestamp: String?
     let lastRenewalTimestamp: String?
+    let domainValidation: Registration.DomainProof?
     let agentStatus: StatusDTO?
     let status: StatusDTO?
     let endpoints: [EndpointDTO]
@@ -507,6 +574,7 @@ private struct AgentDetailsDTO: Decodable {
                 ttl: ttl,
                 registrationTimestamp: registrationTimestamp,
                 lastRenewalTimestamp: lastRenewalTimestamp,
+                domainValidation: domainValidation,
                 links: (links ?? []).map { $0.link() },
                 identities: identities ?? []
             )
@@ -599,6 +667,7 @@ private struct ResolutionResponseDTO: Decodable {
 
 private struct CertificateDTO: Decodable {
     let certificatePEM: String
+    let chainPEM: String?
     let certificateIssuer: String?
     let certificateSubject: String?
     let certificateSerialNumber: String?
@@ -611,6 +680,7 @@ private struct CertificateDTO: Decodable {
     func certificate() -> Certificate {
         Certificate(
             pem: certificatePEM,
+            chainPEM: chainPEM,
             issuer: certificateIssuer,
             subject: certificateSubject,
             serialNumber: certificateSerialNumber,
@@ -620,6 +690,49 @@ private struct CertificateDTO: Decodable {
             publicKeyAlgorithm: certificatePublicKeyAlgorithm,
             signatureAlgorithm: certificateSignatureAlgorithm
         )
+    }
+}
+
+private struct DomainValidationStartRequestDTO: Encodable {
+    let domain: String?
+    let method: String
+}
+
+private struct DomainValidationChallengeDTO: Decodable {
+    let validationId: String
+    let domain: String
+    let challenge: ChallengeDTO
+
+    func domainValidationChallenge() throws(ANSFailure) -> Registration.DomainValidationChallenge {
+        try withANSFailure {
+            Registration.DomainValidationChallenge(
+                validationID: validationId,
+                domain: try Host(rawValue: domain),
+                challenge: challenge.challenge()
+            )
+        }
+    }
+}
+
+private struct VerifyDomainChallengeRequestDTO: Encodable {
+    let validationId: String
+}
+
+private struct IdentityCertificateSubmissionResponseDTO: Decodable {
+    let csrId: String?
+    let message: String?
+    let fingerprint: String?
+
+    func result() throws(ANSFailure) -> Registration.IdentityCertificateResult {
+        try withANSFailure {
+            if let fingerprint {
+                return .binding(try Fingerprint(rawValue: fingerprint))
+            }
+            if let csrId {
+                return .csr(CSRSubmission(csrID: csrId, message: message))
+            }
+            throw ParsingError.missingField("csrId or fingerprint")
+        }
     }
 }
 
@@ -738,7 +851,8 @@ private struct IdentityRegistrationRequestDTO: Encodable {
 }
 
 private struct VerifyControlRequestDTO: Encodable {
-    let signedProofs: [String]
+    let signedProofs: [String]?
+    let ethSignature: Identity.EthereumSignature?
 }
 
 private struct IdentityLinkRequestDTO: Encodable {

@@ -5,6 +5,10 @@ public struct CertificateIdentity: Sendable, Hashable {
     public let fingerprint: Fingerprint
     public let derBytes: Bytes?
     public let subjectPublicKeyInfoBytes: Bytes?
+    public let notBeforeUnix: Int64?
+    public let notAfterUnix: Int64?
+    public let hasDigitalSignatureKeyUsage: Bool?
+    public let extendedKeyUsageOIDs: [String]
 
     public init(
         commonName: String? = nil,
@@ -12,7 +16,11 @@ public struct CertificateIdentity: Sendable, Hashable {
         uriNames: [String] = [],
         fingerprint: Fingerprint,
         derBytes: Bytes? = nil,
-        subjectPublicKeyInfoBytes: Bytes? = nil
+        subjectPublicKeyInfoBytes: Bytes? = nil,
+        notBeforeUnix: Int64? = nil,
+        notAfterUnix: Int64? = nil,
+        hasDigitalSignatureKeyUsage: Bool? = nil,
+        extendedKeyUsageOIDs: [String] = []
     ) {
         self.commonName = commonName
         self.dnsNames = dnsNames
@@ -20,6 +28,10 @@ public struct CertificateIdentity: Sendable, Hashable {
         self.fingerprint = fingerprint
         self.derBytes = derBytes
         self.subjectPublicKeyInfoBytes = subjectPublicKeyInfoBytes
+        self.notBeforeUnix = notBeforeUnix
+        self.notAfterUnix = notAfterUnix
+        self.hasDigitalSignatureKeyUsage = hasDigitalSignatureKeyUsage
+        self.extendedKeyUsageOIDs = extendedKeyUsageOIDs
     }
 
     public init(derBytes: Bytes) throws(CertificateError) {
@@ -36,7 +48,11 @@ public struct CertificateIdentity: Sendable, Hashable {
             uriNames: parsed.uriNames,
             fingerprint: fingerprint,
             derBytes: derBytes,
-            subjectPublicKeyInfoBytes: parsed.subjectPublicKeyInfoBytes
+            subjectPublicKeyInfoBytes: parsed.subjectPublicKeyInfoBytes,
+            notBeforeUnix: parsed.notBeforeUnix,
+            notAfterUnix: parsed.notAfterUnix,
+            hasDigitalSignatureKeyUsage: parsed.hasDigitalSignatureKeyUsage,
+            extendedKeyUsageOIDs: parsed.extendedKeyUsageOIDs
         )
     }
 
@@ -56,38 +72,111 @@ public struct CertificateIdentity: Sendable, Hashable {
                 continue
             }
         }
-        if let commonName {
-            return try Host(rawValue: commonName)
-        }
-        throw .missingField("certificate host")
+        throw .missingField("certificate DNS SAN")
     }
 
     public func matches(host expectedHost: Host) -> Bool {
+        // ANS-2 §3.1 & ANS-6 §6.1: DNS coverage MUST come from dNSName SANs only (RFC 9525).
+        // Common Name and URI SANs cannot supply DNS coverage.
         for dnsName in dnsNames {
-            do {
-                if try Host(rawValue: dnsName) == expectedHost {
-                    return true
-                }
-            } catch {
-                continue
+            if Self.matchesDNSName(dnsName, expectedHost: expectedHost) {
+                return true
             }
         }
+        return false
+    }
 
-        guard dnsNames.isEmpty, let commonName else {
-            return false
+    public func ansName() throws(ParsingError) -> Name {
+        let names = try ansNames()
+        guard let first = names.first else {
+            throw .missingField("ANS URI SAN")
         }
+        for candidate in names.dropFirst() where candidate != first {
+            throw .invalidName(candidate.rawValue)
+        }
+        return first
+    }
+
+    public func ansNames() throws(ParsingError) -> [Name] {
+        var result: [Name] = []
+        for uriName in uriNames where uriName.count >= 6 && uriName.prefix(6).lowercased() == "ans://" {
+            result.append(try Name(rawValue: uriName))
+        }
+        return result
+    }
+
+    public func matchesOptionalANSName(_ expected: Name) -> Bool {
         do {
-            return try Host(rawValue: commonName) == expectedHost
+            let names = try ansNames()
+            return names.allSatisfy { $0 == expected }
         } catch {
             return false
         }
     }
 
-    public func ansName() throws(ParsingError) -> Name {
-        for uriName in uriNames where uriName.hasPrefix("ans://") {
-            return try Name(rawValue: uriName)
+    /// ANS-6 §7.5 & §11.1: Checks `notBefore <= now <= notAfter` when validity bounds are known.
+    public func isValid(at unixTime: Int64) -> Bool {
+        if let notBeforeUnix, unixTime < notBeforeUnix {
+            return false
         }
-        throw .missingField("ANS URI SAN")
+        if let notAfterUnix, unixTime > notAfterUnix {
+            return false
+        }
+        return true
+    }
+
+    /// ANS-2 §3.2: Method B (DPoP) requires digitalSignature if Key Usage is present,
+    /// and if EKU is present it must include anyExtendedKeyUsage, serverAuth, or clientAuth.
+    public var permitsDPoPSigning: Bool {
+        if let hasDigitalSignatureKeyUsage, !hasDigitalSignatureKeyUsage {
+            return false
+        }
+        if extendedKeyUsageOIDs.isEmpty {
+            return true
+        }
+        return extendedKeyUsageOIDs.contains("2.5.29.37.0")
+            || extendedKeyUsageOIDs.contains("1.3.6.1.5.5.7.3.1")
+            || extendedKeyUsageOIDs.contains("1.3.6.1.5.5.7.3.2")
+    }
+
+    /// ANS-6 §10: mTLS client authentication rejects server-only EKU certificates.
+    /// If EKU is present, it must include clientAuth (1.3.6.1.5.5.7.3.2) or anyExtendedKeyUsage (2.5.29.37.0).
+    public var permitsMTLSClientAuth: Bool {
+        if extendedKeyUsageOIDs.isEmpty {
+            return true
+        }
+        return extendedKeyUsageOIDs.contains("2.5.29.37.0")
+            || extendedKeyUsageOIDs.contains("1.3.6.1.5.5.7.3.2")
+    }
+
+    private static func matchesDNSName(_ rawPattern: String, expectedHost: Host) -> Bool {
+        var normalized = rawPattern.lowercased()
+        if normalized.hasSuffix(".") {
+            normalized.removeLast()
+        }
+        guard !normalized.isEmpty else {
+            return false
+        }
+
+        if let exactHost = try? Host(rawValue: normalized) {
+            return exactHost == expectedHost
+        }
+
+        // RFC 9525 wildcard matching: only a single complete leftmost "*" label is valid.
+        guard normalized.hasPrefix("*.") else {
+            return false
+        }
+        let suffix = String(normalized.dropFirst(2))
+        guard !suffix.contains("*"), let baseDomain = try? Host(rawValue: suffix) else {
+            return false
+        }
+
+        let expectedLabels = expectedHost.rawValue.split(separator: ".", omittingEmptySubsequences: false)
+        let suffixLabels = baseDomain.rawValue.split(separator: ".", omittingEmptySubsequences: false)
+        guard expectedLabels.count == suffixLabels.count + 1 else {
+            return false
+        }
+        return expectedLabels.dropFirst().elementsEqual(suffixLabels)
     }
 }
 
@@ -101,6 +190,10 @@ private enum CertificateParser {
         var dnsNames: [String]
         var uriNames: [String]
         var subjectPublicKeyInfoBytes: Bytes
+        var notBeforeUnix: Int64?
+        var notAfterUnix: Int64?
+        var hasDigitalSignatureKeyUsage: Bool?
+        var extendedKeyUsageOIDs: [String]
     }
 
     static func parse(_ der: Bytes) throws(CertificateError) -> Parsed {
@@ -125,29 +218,111 @@ private enum CertificateParser {
         _ = try tbs.readElement(name: "serialNumber")
         _ = try tbs.readElement(name: "signature")
         _ = try tbs.readElement(name: "issuer")
-        _ = try tbs.readElement(name: "validity")
+        let validity = try tbs.read(tag: 0x30, name: "validity")
+        let (notBeforeUnix, notAfterUnix) = try parseValidity(validity.content)
         let subject = try tbs.read(tag: 0x30, name: "subject")
         let commonName = try parseCommonName(subject.content)
         let subjectPublicKeyInfo = try tbs.read(tag: 0x30, name: "subjectPublicKeyInfo")
 
         var dnsNames: [String] = []
         var uriNames: [String] = []
+        var hasDigitalSignatureKeyUsage: Bool?
+        var extendedKeyUsageOIDs: [String] = []
         while !tbs.isAtEnd {
             let element = try tbs.readElement(name: "optional tbs field")
             guard element.tag == 0xA3 else {
                 continue
             }
-            let names = try parseSubjectAlternativeNames(element.content)
-            dnsNames.append(contentsOf: names.dnsNames)
-            uriNames.append(contentsOf: names.uriNames)
+            let parsedExtensions = try parseExtensions(element.content)
+            dnsNames.append(contentsOf: parsedExtensions.dnsNames)
+            uriNames.append(contentsOf: parsedExtensions.uriNames)
+            if let ku = parsedExtensions.hasDigitalSignatureKeyUsage {
+                hasDigitalSignatureKeyUsage = ku
+            }
+            extendedKeyUsageOIDs.append(contentsOf: parsedExtensions.extendedKeyUsageOIDs)
         }
 
         return Parsed(
             commonName: commonName,
             dnsNames: dnsNames,
             uriNames: uriNames,
-            subjectPublicKeyInfoBytes: subjectPublicKeyInfo.fullBytes
+            subjectPublicKeyInfoBytes: subjectPublicKeyInfo.fullBytes,
+            notBeforeUnix: notBeforeUnix,
+            notAfterUnix: notAfterUnix,
+            hasDigitalSignatureKeyUsage: hasDigitalSignatureKeyUsage,
+            extendedKeyUsageOIDs: extendedKeyUsageOIDs
         )
+    }
+
+    private static func parseValidity(_ validityBytes: Bytes) throws(CertificateError) -> (Int64, Int64) {
+        var reader = DERReader(validityBytes)
+        let notBefore = try reader.readElement(name: "notBefore")
+        let notAfter = try reader.readElement(name: "notAfter")
+        guard reader.isAtEnd else {
+            throw .invalidDER("Trailing fields in validity")
+        }
+        return (try parseTime(notBefore), try parseTime(notAfter))
+    }
+
+    private static func parseTime(_ element: DERElement) throws(CertificateError) -> Int64 {
+        let text = String(decoding: element.content, as: UTF8.self)
+        let bytes = Array(text.utf8)
+        let year: Int
+        let offset: Int
+        switch element.tag {
+        case 0x17: // UTCTime: YYMMDDHHMMSSZ
+            guard bytes.count == 13, bytes[12] == 0x5A else {
+                throw .invalidDER("Invalid UTCTime in certificate validity")
+            }
+            let yy = try parseTwoDigits(bytes[0], bytes[1])
+            year = yy >= 50 ? 1900 + yy : 2000 + yy
+            offset = 2
+        case 0x18: // GeneralizedTime: YYYYMMDDHHMMSSZ
+            guard bytes.count == 15, bytes[14] == 0x5A else {
+                throw .invalidDER("Invalid GeneralizedTime in certificate validity")
+            }
+            let century = try parseTwoDigits(bytes[0], bytes[1])
+            let yy = try parseTwoDigits(bytes[2], bytes[3])
+            year = century * 100 + yy
+            offset = 4
+        default:
+            throw .invalidDER("Unsupported time tag \(element.tag) in validity")
+        }
+
+        let month = try parseTwoDigits(bytes[offset], bytes[offset + 1])
+        let day = try parseTwoDigits(bytes[offset + 2], bytes[offset + 3])
+        let hour = try parseTwoDigits(bytes[offset + 4], bytes[offset + 5])
+        let minute = try parseTwoDigits(bytes[offset + 6], bytes[offset + 7])
+        let second = try parseTwoDigits(bytes[offset + 8], bytes[offset + 9])
+
+        guard (1...12).contains(month),
+              (1...31).contains(day),
+              (0...23).contains(hour),
+              (0...59).contains(minute),
+              (0...60).contains(second) else {
+            throw .invalidDER("Out-of-range calendar fields in certificate validity")
+        }
+
+        let days = daysFromCivil(year: year, month: month, day: day)
+        return days * 86_400 + Int64(hour) * 3_600 + Int64(minute) * 60 + Int64(second)
+    }
+
+    private static func parseTwoDigits(_ first: UInt8, _ second: UInt8) throws(CertificateError) -> Int {
+        guard first >= 48, first <= 57, second >= 48, second <= 57 else {
+            throw .invalidDER("Non-digit character in certificate time")
+        }
+        return Int(first - 48) * 10 + Int(second - 48)
+    }
+
+    // Howard Hinnant's civil-to-days algorithm (days since 1970-01-01 UTC).
+    private static func daysFromCivil(year: Int, month: Int, day: Int) -> Int64 {
+        let adjustedYear = Int64(year - (month <= 2 ? 1 : 0))
+        let era = (adjustedYear >= 0 ? adjustedYear : adjustedYear - 399) / 400
+        let yoe = adjustedYear - era * 400
+        let m = Int64(month)
+        let doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + Int64(day) - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146_097 + doe - 719_468
     }
 
     private static func parseCommonName(_ subjectBytes: Bytes) throws(CertificateError) -> String? {
@@ -171,17 +346,21 @@ private enum CertificateParser {
         return nil
     }
 
-    private static func parseSubjectAlternativeNames(
-        _ explicitBytes: Bytes
-    ) throws(CertificateError) -> (dnsNames: [String], uriNames: [String]) {
+    private struct ParsedExtensions {
+        var dnsNames: [String] = []
+        var uriNames: [String] = []
+        var hasDigitalSignatureKeyUsage: Bool?
+        var extendedKeyUsageOIDs: [String] = []
+    }
+
+    private static func parseExtensions(_ explicitBytes: Bytes) throws(CertificateError) -> ParsedExtensions {
         var explicit = DERReader(explicitBytes)
         let extensions = try explicit.read(tag: 0x30, name: "extensions")
         guard explicit.isAtEnd else {
             throw .invalidDER("Trailing fields after extensions")
         }
         var extensionReader = DERReader(extensions.content)
-        var dnsNames: [String] = []
-        var uriNames: [String] = []
+        var result = ParsedExtensions()
 
         while !extensionReader.isAtEnd {
             let ext = try extensionReader.read(tag: 0x30, name: "extension")
@@ -194,26 +373,72 @@ private enum CertificateParser {
             guard extReader.isAtEnd else {
                 throw .invalidDER("Trailing fields in extension")
             }
-            guard oid.content.elementsEqual([0x55, 0x1D, 0x11]) else {
-                continue
-            }
 
-            var san = DERReader(value.content)
-            let names = try san.read(tag: 0x30, name: "subjectAltName")
-            guard san.isAtEnd else {
-                throw .invalidDER("Trailing fields in subjectAltName")
-            }
-            var namesReader = DERReader(names.content)
-            while !namesReader.isAtEnd {
-                let name = try namesReader.readElement(name: "generalName")
-                if name.tag == 0x82 {
-                    dnsNames.append(String(decoding: name.content, as: UTF8.self))
-                } else if name.tag == 0x86 {
-                    uriNames.append(String(decoding: name.content, as: UTF8.self))
+            if oid.content.elementsEqual([0x55, 0x1D, 0x11]) { // subjectAltName
+                var san = DERReader(value.content)
+                let names = try san.read(tag: 0x30, name: "subjectAltName")
+                guard san.isAtEnd else {
+                    throw .invalidDER("Trailing fields in subjectAltName")
+                }
+                var namesReader = DERReader(names.content)
+                while !namesReader.isAtEnd {
+                    let name = try namesReader.readElement(name: "generalName")
+                    if name.tag == 0x82 {
+                        result.dnsNames.append(String(decoding: name.content, as: UTF8.self))
+                    } else if name.tag == 0x86 {
+                        result.uriNames.append(String(decoding: name.content, as: UTF8.self))
+                    }
+                }
+            } else if oid.content.elementsEqual([0x55, 0x1D, 0x0F]) { // keyUsage
+                var kuReader = DERReader(value.content)
+                let bitString = try kuReader.read(tag: 0x03, name: "keyUsage")
+                guard bitString.content.count >= 2 else {
+                    throw .invalidDER("Invalid keyUsage BIT STRING")
+                }
+                // Bit 0 (MSB of first content byte after unused-bits count) is digitalSignature.
+                result.hasDigitalSignatureKeyUsage = (bitString.content[1] & 0x80) != 0
+            } else if oid.content.elementsEqual([0x55, 0x1D, 0x25]) { // extKeyUsage
+                var ekuReader = DERReader(value.content)
+                let sequence = try ekuReader.read(tag: 0x30, name: "extKeyUsage")
+                var oidsReader = DERReader(sequence.content)
+                while !oidsReader.isAtEnd {
+                    let ekuOID = try oidsReader.read(tag: 0x06, name: "extKeyUsage oid")
+                    if let decoded = decodeOID(ekuOID.content) {
+                        result.extendedKeyUsageOIDs.append(decoded)
+                    }
                 }
             }
         }
-        return (dnsNames, uriNames)
+        return result
+    }
+
+    private static func decodeOID(_ bytes: Bytes) -> String? {
+        guard !bytes.isEmpty else {
+            return nil
+        }
+        let first = bytes[0]
+        let arc0 = Int(first / 40)
+        let arc1 = Int(first % 40)
+        var components: [String] = [String(arc0), String(arc1)]
+        var value: UInt64 = 0
+        var inArc = false
+        for index in 1..<bytes.count {
+            let byte = bytes[index]
+            inArc = true
+            guard value <= (UInt64.max >> 7) else {
+                return nil
+            }
+            value = (value << 7) | UInt64(byte & 0x7F)
+            if (byte & 0x80) == 0 {
+                components.append(String(value))
+                value = 0
+                inArc = false
+            }
+        }
+        guard !inArc else {
+            return nil
+        }
+        return components.joined(separator: ".")
     }
 
     private static func string(from element: DERElement) -> String? {
